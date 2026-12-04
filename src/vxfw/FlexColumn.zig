@@ -71,15 +71,7 @@ pub fn draw(self: *const FlexColumn, ctx: vxfw.DrawContext) Allocator.Error!vxfw
             vxfw.Surface.empty(child.widget)
         else
             try child.widget.draw(child_ctx);
-        // Some widgets have a minimum drawable height of their own.
-        if (surface.size.height > child_height) {
-            surface.size.height = child_height;
-            if (surface.cursor) |cursor| {
-                if (cursor.row >= child_height) surface.cursor = null;
-            }
-            if (surface.buffer.len != 0)
-                surface.buffer = surface.buffer[0 .. @as(usize, surface.size.width) * child_height];
-        }
+        if (surface.size.height > child_height) surface = surface.trimHeight(child_height);
 
         subsurface.* = .{ .origin = .{ .col = 0, .row = used_height }, .surface = surface };
         width = @max(width, surface.size.width);

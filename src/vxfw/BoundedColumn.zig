@@ -1,7 +1,8 @@
 //! Lays out natural-height rows around an optional fill widget in finite bounds.
 //! Natural children draw once from the priority edge inward, then fill draws
 //! once with the remaining height. Children appear in visual order regardless
-//! of draw order. Fill reserves its full allowance even if it draws fewer rows.
+//! of draw order. The column clips children that exceed their height allowance.
+//! Fill reserves its full allowance even if it draws fewer rows.
 //! The column uses the maximum width and ignores minimum constraints. Its
 //! height is the sum of the drawn rows without fill, or the maximum with fill.
 //! A zero width skips drawing. Children can receive a zero height so they can
@@ -34,13 +35,12 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
         const index = if (self.priority == .bottom) natural_count - 1 - step else step;
         const in_before = index < self.before.len;
         const child = if (in_before) self.before[index] else self.after[index - self.before.len];
-        const surface = try child.draw(ctx.withConstraints(.{}, .{ .width = size.width, .height = remaining }));
-        children[if (in_before) index else index + fill_count] = .{ .origin = .{ .row = 0, .col = 0 }, .surface = surface };
-        remaining -= surface.size.height;
+        const drawn = try drawChild(child, ctx, size.width, remaining);
+        children[if (in_before) index else index + fill_count] = drawn;
+        remaining -= drawn.surface.size.height;
     }
     if (self.fill) |fill| {
-        const surface = try fill.draw(ctx.withConstraints(.{}, .{ .width = size.width, .height = remaining }));
-        children[self.before.len] = .{ .origin = .{ .row = 0, .col = 0 }, .surface = surface };
+        children[self.before.len] = try drawChild(fill, ctx, size.width, remaining);
     }
 
     var row: u16 = 0;
@@ -49,6 +49,12 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
         row += if (self.fill != null and index == self.before.len) remaining else child.surface.size.height;
     }
     return .{ .widget = self.widget(), .size = .{ .width = size.width, .height = row }, .buffer = &.{}, .children = children };
+}
+
+fn drawChild(child: vxfw.Widget, ctx: vxfw.DrawContext, width: u16, height: u16) std.mem.Allocator.Error!vxfw.SubSurface {
+    var surface = try child.draw(ctx.withConstraints(.{}, .{ .width = width, .height = height }));
+    if (surface.size.height > height) surface = surface.trimHeight(height);
+    return .{ .origin = .{ .row = 0, .col = 0 }, .surface = surface };
 }
 
 test BoundedColumn {
@@ -191,4 +197,61 @@ test "keeps child metadata after the cell arena resets" {
 
 test "refAllDecls" {
     std.testing.refAllDecls(@This());
+}
+
+test "BoundedColumn clips over-height natural and fill surfaces" {
+    const vaxis = @import("../main.zig");
+    const child: vxfw.Text = .{ .text = "body" };
+    const border: vxfw.Border = .{ .child = child.widget() };
+    const Probe = struct {
+        fn widget(self: *const @This()) vxfw.Widget {
+            return .{ .userdata = @constCast(self), .drawFn = drawProbe, .eventHandler = event };
+        }
+
+        fn event(_: *anyopaque, _: *vxfw.EventContext, _: vxfw.Event) !void {}
+
+        fn drawProbe(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Surface {
+            const self: *const @This() = @ptrCast(@alignCast(raw));
+            const surface = try vxfw.Surface.init(ctx.cell_arena, self.widget(), .{ .width = ctx.max.width.?, .height = 2 });
+            @memset(surface.buffer, .{ .char = .{ .grapheme = "x", .width = 1 } });
+            return surface;
+        }
+    };
+    const probe: Probe = .{};
+    const padding: vxfw.Padding = .{ .child = probe.widget(), .padding = vxfw.Padding.vertical(1) };
+    const footer: vxfw.Text = .{ .text = "footer" };
+    const width = 8;
+    for ([_]vxfw.Widget{ border.widget(), padding.widget() }) |oversized| {
+        for ([_]bool{ false, true }) |fill| {
+            const column: BoundedColumn = .{
+                .before = if (fill) &.{} else &.{oversized},
+                .fill = if (fill) oversized else null,
+                .after = &.{footer.widget()},
+            };
+            for ([_]u16{ 0, 1, 2, 3 }) |height| {
+                var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+                defer arena.deinit();
+                const ctx: vxfw.DrawContext = .{ .arena = arena.allocator(), .cell_arena = arena.allocator(), .min = .{}, .max = .{ .width = width, .height = height }, .cell_size = .{} };
+                const surface = try column.widget().draw(ctx);
+                try std.testing.expectEqual(height, surface.size.height);
+                try std.testing.expectEqual(height -| 1, surface.children[0].surface.size.height);
+                try std.testing.expectEqual(height -| 1, surface.children[1].origin.row);
+                if (height == 0) continue;
+                var screen = try vaxis.Screen.init(std.testing.allocator, .{ .cols = width, .rows = height, .x_pixel = 0, .y_pixel = 0 });
+                defer screen.deinit(std.testing.allocator);
+                try surface.render(.{ .x_off = 0, .y_off = 0, .parent_x_off = 0, .parent_y_off = 0, .width = width, .height = height, .screen = &screen }, footer.widget());
+                try std.testing.expectEqualStrings("f", screen.readCell(0, height - 1).?.char.grapheme);
+                try std.testing.expect(!std.mem.eql(u8, "x", screen.readCell(width - 1, height - 1).?.char.grapheme));
+                var hits: std.ArrayList(vxfw.HitResult) = .empty;
+                try surface.hitTest(arena.allocator(), &hits, .{ .row = height - 1, .col = width - 1 });
+                try std.testing.expectEqual(0, hits.items.len);
+                if (height == 3 and oversized.eql(padding.widget())) {
+                    try std.testing.expectEqualStrings("x", screen.readCell(width - 1, 1).?.char.grapheme);
+                    try surface.hitTest(arena.allocator(), &hits, .{ .row = 1, .col = width - 1 });
+                    try std.testing.expectEqual(1, hits.items.len);
+                    try std.testing.expect(hits.items[0].widget.eql(probe.widget()));
+                }
+            }
+        }
+    }
 }
