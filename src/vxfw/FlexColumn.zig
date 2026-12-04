@@ -160,3 +160,27 @@ test FlexColumn {
 test "refAllDecls" {
     std.testing.refAllDecls(@This());
 }
+
+test "FlexColumn fits natural children into a short viewport" {
+    const Text = @import("Text.zig");
+    const first: Text = .{ .text = "first\nsecond" };
+    const last: Text = .{ .text = "last" };
+    const column: FlexColumn = .{ .children = &.{
+        .{ .widget = first.widget(), .flex = 0 },
+        .{ .widget = last.widget(), .flex = 1 },
+    } };
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const drawn = try column.widget().draw(.{
+        .arena = arena.allocator(),
+        .min = .{ .width = 6 },
+        .max = .{ .width = 10, .height = 1 },
+        .cell_size = .{},
+    });
+    try std.testing.expectEqual(vxfw.Size{ .width = 6, .height = 1 }, drawn.size);
+    try std.testing.expectEqual(0, drawn.children[0].origin.row);
+    try std.testing.expectEqual(1, drawn.children[0].surface.size.height);
+    try std.testing.expectEqualStrings("f", drawn.children[0].surface.buffer[0].char.grapheme);
+    try std.testing.expectEqual(1, drawn.children[1].origin.row);
+    try std.testing.expectEqual(0, drawn.children[1].surface.size.height);
+}
