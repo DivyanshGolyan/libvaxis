@@ -42,6 +42,16 @@ clipboard_mode: bool = false,
 terminal_disconnected: bool = false,
 clipboard: ?Clipboard = null,
 
+// This tracks only committed focus and terminal blur. It does not validate a
+// widget removed by an event callback before the next committed layout.
+paste_focus: PasteFocus = .idle,
+
+const PasteFocus = union(enum) {
+    idle,
+    active: Widget,
+    draining,
+};
+
 /// A coalesced notification for one App.run consumer. Keep its address stable
 /// until run has returned and every notifying task has joined.
 pub const Wake = struct {
@@ -137,6 +147,8 @@ pub fn deinit(self: *App) void {
 
 pub fn run(self: *App, widget: vxfw.Widget, opts: Options) anyerror!void {
     self.terminal_disconnected = false;
+    self.paste_focus = .idle;
+    defer self.paste_focus = .idle;
     self.runLoop(widget, opts) catch |err| {
         if (err == error.TerminalDisconnected and self.terminal_disconnected) return;
         return err;
@@ -300,7 +312,7 @@ fn runLoop(self: *App, widget: vxfw.Widget, opts: Options) anyerror!void {
         // Store the last frame
         mouse_handler.commitFrame(surface);
         // Update the focus handler list
-        try focus_handler.update(self.allocator, surface);
+        try self.updateFocusPath(&focus_handler, surface);
         try self.syncClipboard(widget);
         const legacy_mouse_shape = self.vx.screen.mouse_shape;
         defer self.vx.setMouseShape(legacy_mouse_shape);
@@ -321,8 +333,19 @@ fn updateFocus(self: *App, ctx: *vxfw.EventContext, handler: *FocusHandler) anye
     while (self.wants_focus) |widget| {
         self.wants_focus = null;
         try handler.focusWidget(ctx, widget);
+        self.pasteFocusChanged(handler.focused_widget);
         try self.handleCommand(&ctx.cmds);
     }
+}
+
+fn updateFocusPath(self: *App, handler: *FocusHandler, surface: vxfw.Surface) Allocator.Error!void {
+    try handler.update(self.allocator, surface);
+    self.pasteFocusChanged(handler.focused_widget);
+}
+
+fn pasteFocusChanged(self: *App, focused: Widget) void {
+    if (self.paste_focus == .active and !self.paste_focus.active.eql(focused))
+        self.paste_focus = .draining;
 }
 
 fn dispatchEvents(
@@ -344,8 +367,29 @@ fn dispatchEvents(
             else => return err,
         }) orelse break;
         defer resetEventState(ctx);
+        if (self.paste_focus == .draining and switch (event) {
+            .key_press, .key_release, .paste_start => true,
+            else => false,
+        }) continue;
         switch (event) {
+            .paste_start => {
+                if (self.paste_focus == .idle) self.paste_focus = .{ .active = focus_handler.focused_widget };
+                try focus_handler.handleEvent(ctx, .paste_start);
+                try self.handleCommand(&ctx.cmds);
+            },
+            .paste_end => {
+                const draining = self.paste_focus == .draining;
+                self.paste_focus = .idle;
+                if (draining) {
+                    // Root capture owns the matching boundary even when the
+                    // recipient was cancelled. Drained keys do not reach it.
+                    ctx.phase = .capturing;
+                    try focus_handler.root.captureEvent(ctx, .paste_end);
+                } else try focus_handler.handleEvent(ctx, .paste_end);
+                try self.handleCommand(&ctx.cmds);
+            },
             .focus_out => {
+                if (self.paste_focus == .active) self.paste_focus = .draining;
                 if (self.clipboard) |*clipboard| clipboard.window_focused = false;
                 try mouse_handler.mouseExit(self, ctx);
                 try focus_handler.handleEvent(ctx, .focus_out);
@@ -2209,4 +2253,116 @@ test "wakeable run coalesces notifications, services timers, and draws at the pe
     }
     probe.signal.notify(probe.io);
     try testing.expectEqual(3, probe.callbacks);
+}
+
+const PasteFocusProbe = struct {
+    const Node = struct {
+        request: ?Widget = null,
+        consume_start: bool = false,
+        starts: usize = 0,
+        ends: usize = 0,
+        shortcuts: usize = 0,
+        releases: usize = 0,
+        keys: usize = 0,
+        last_key: u21 = 0,
+
+        fn widget(self: *@This()) Widget {
+            return .{ .userdata = self, .captureHandler = capture, .eventHandler = handle, .drawFn = draw };
+        }
+        fn capture(raw: *anyopaque, ctx: *vxfw.EventContext, ev: vxfw.Event) !void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            switch (ev) {
+                .paste_start => {
+                    self.starts += 1;
+                    if (self.consume_start) ctx.consumeEvent();
+                },
+                .paste_end => self.ends += 1,
+                .key_press => |key| if (key.mods.ctrl) {
+                    self.shortcuts += 1;
+                },
+                .key_release => self.releases += 1,
+                else => {},
+            }
+        }
+        fn handle(raw: *anyopaque, ctx: *vxfw.EventContext, ev: vxfw.Event) !void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            switch (ev) {
+                .app => if (self.request) |next| {
+                    try ctx.requestFocus(next);
+                    ctx.consumeEvent();
+                },
+                .key_press => |key| if (ctx.phase == .at_target) {
+                    self.keys += 1;
+                    self.last_key = key.codepoint;
+                },
+                else => {},
+            }
+        }
+        fn draw(raw: *anyopaque, _: vxfw.DrawContext) Allocator.Error!vxfw.Surface {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            return .empty(self.widget());
+        }
+    };
+};
+
+test "paste focus custody: committed focus and window blur drain until the end marker" {
+    const testing = std.testing;
+    const Case = enum { unchanged, same_focus, new_focus, blur, missing_after_frame };
+    for ([_]Case{ .blur, .unchanged, .same_focus, .new_focus, .missing_after_frame }) |case| {
+        for ([_]bool{ false, true }) |consume_start| {
+            var app: App = .{ .io = testing.io, .allocator = testing.allocator, .tty = undefined, .vx = undefined, .timers = .empty, .wants_focus = null };
+            var root: PasteFocusProbe.Node = .{ .consume_start = consume_start };
+            var first: PasteFocusProbe.Node = .{};
+            var second: PasteFocusProbe.Node = .{};
+            var children = [_]vxfw.SubSurface{
+                .{ .origin = .{ .row = 0, .col = 0 }, .surface = .empty(first.widget()) },
+                .{ .origin = .{ .row = 1, .col = 0 }, .surface = .empty(second.widget()) },
+            };
+            var surface: vxfw.Surface = .empty(root.widget());
+            surface.children = &children;
+            var focus = FocusHandler.init(testing.allocator, root.widget());
+            defer focus.deinit(testing.allocator);
+            var mouse = MouseHandler.init(root.widget());
+            defer mouse.deinit(testing.allocator);
+            var ctx: vxfw.EventContext = .{ .io = testing.io, .alloc = testing.allocator, .cmds = .empty };
+            defer ctx.cmds.deinit(testing.allocator);
+            try focus.focusWidget(&ctx, first.widget());
+            try focus.update(testing.allocator, surface);
+            var loop: EventLoop = .init(testing.io, &app.tty, &app.vx);
+            try loop.postEvent(.paste_start);
+            try app.dispatchEvents(&loop, &ctx, &mouse, &focus);
+            if (case == .same_focus or case == .new_focus) {
+                root.request = if (case == .same_focus) first.widget() else second.widget();
+                try loop.postEvent(.{ .app = .{ .name = "focus" } });
+                try app.dispatchEvents(&loop, &ctx, &mouse, &focus);
+                try app.updateFocus(&ctx, &focus);
+                try focus.update(testing.allocator, surface);
+            }
+            if (case == .blur) {
+                try loop.postEvent(.focus_out);
+                try loop.postEvent(.focus_in);
+                try app.dispatchEvents(&loop, &ctx, &mouse, &focus);
+            }
+            if (case == .missing_after_frame) {
+                surface.children = children[1..];
+                try app.updateFocusPath(&focus, surface);
+            }
+            const draining = case == .new_focus or case == .blur or case == .missing_after_frame;
+            try loop.postEvent(.{ .key_press = .{ .codepoint = if (draining) 'c' else 'p', .mods = if (draining) .{ .ctrl = true } else .{} } });
+            try loop.postEvent(.{ .key_release = .{ .codepoint = 'r' } });
+            try loop.postEvent(.paste_end);
+            try loop.postEvent(.{ .key_press = .{ .codepoint = 'x', .text = "x" } });
+            try app.dispatchEvents(&loop, &ctx, &mouse, &focus);
+            try testing.expectEqual(@as(usize, 1), root.starts);
+            try testing.expectEqual(@as(usize, 1), root.ends);
+            try testing.expectEqual(@as(usize, if (consume_start) 0 else 1), first.starts);
+            try testing.expectEqual(@as(usize, if (draining) 0 else 1), first.ends);
+            try testing.expectEqual(@as(usize, 0), second.ends);
+            try testing.expectEqual(@as(usize, 0), root.shortcuts);
+            try testing.expectEqual(@as(usize, if (draining) 0 else 1), root.releases);
+            try testing.expectEqual(@as(usize, if (case == .unchanged or case == .same_focus) 2 else if (case == .blur) 1 else 0), first.keys);
+            try testing.expectEqual(@as(usize, if (case == .new_focus) 1 else 0), second.keys);
+            if (case == .new_focus) try testing.expectEqual(@as(u21, 'x'), second.last_key) else if (case != .missing_after_frame) try testing.expectEqual(@as(u21, 'x'), first.last_key);
+        }
+    }
 }

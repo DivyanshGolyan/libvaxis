@@ -27,8 +27,9 @@ IN_HANDLER = b"fixture:in-handler\n"
 
 
 class Session:
-    def __init__(self, wake=False):
+    def __init__(self, wake=False, paste=False):
         self.wake = wake
+        self.paste = paste
         self.master, self.slave = pty.openpty()
         self.selector = selectors.DefaultSelector()
         self.output = {"terminal": bytearray(), "stderr": bytearray()}
@@ -53,7 +54,7 @@ class Session:
         self.child = subprocess.Popen(
             [FIXTURE], stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
             stderr=subprocess.PIPE, preexec_fn=acquire_terminal,
-            env={**os.environ, "TERM": "xterm", **({"VAXIS_TEST_WAKE": "1"} if self.wake else {})},
+            env={**os.environ, "TERM": "xterm", **({"VAXIS_TEST_WAKE": "1"} if self.wake else {}), **({"VAXIS_TEST_PASTE": "1"} if self.paste else {})},
         )
         self.selector.register(self.master, selectors.EVENT_READ, "terminal")
         self.selector.register(self.child.stderr, selectors.EVENT_READ, "stderr")
@@ -101,7 +102,7 @@ class AppPtyTests(unittest.TestCase):
     wake = False
 
     def setUp(self):
-        self.session = Session(wake=self.wake)
+        self.session = Session(wake=self.wake, paste=self._testMethodName.startswith("test_paste_"))
         self.addCleanup(self.session.close)
         self.original_termios = termios.tcgetattr(self.session.slave)
         self.session.start()
@@ -199,6 +200,28 @@ class AppPtyTests(unittest.TestCase):
         self.session.child.stdin.write(b"g")
         self.session.child.stdin.flush()
         self.assert_result(b"TerminalDisconnected")
+
+    def test_paste_blur_drains_shortcut_until_end(self):
+        self.finish_startup()
+        os.write(self.session.master, b"\x1b[200~a\x1b[O\x03\x1b[201~")
+        self.session.wait_for("stderr", b"fixture:paste-end:a\n")
+        os.write(self.session.master, b"q")
+        self.assert_result(b"ok", check_termios=True)
+        output = self.session.output["stderr"]
+        self.assertIn(b"fixture:paste-blur\n", output)
+        self.assertNotIn(b"fixture:paste-shortcut\n", output)
+        self.assertEqual(output.count(b"fixture:paste-start\n"), 1)
+        self.assertEqual(output.count(b"fixture:paste-end:"), 1)
+
+    def test_paste_multiline_remains_on_textarea(self):
+        self.finish_startup()
+        os.write(self.session.master, b"\x1b[200~hello\r\nworld\x1b[201~")
+        self.session.wait_for("stderr", b"fixture:paste-end:hello\nworld\n")
+        os.write(self.session.master, b"q")
+        self.assert_result(b"ok", check_termios=True)
+        output = self.session.output["stderr"]
+        self.assertEqual(output.count(b"fixture:paste-start\n"), 1)
+        self.assertEqual(output.count(b"fixture:paste-end:"), 1)
 
     def test_clean_exit_restores_termios(self):
         self.finish_startup()

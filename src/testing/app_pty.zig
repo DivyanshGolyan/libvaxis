@@ -6,15 +6,39 @@ const Model = struct {
     output: *std.Io.Writer,
     check_termios: bool = false,
     clipboard_ready: bool = false,
+    paste_probe: bool = false,
+    editor_storage: [128]u8 = undefined,
+    editor: vxfw.TextArea = undefined,
 
     fn widget(self: *Model) vxfw.Widget {
-        return .{ .userdata = self, .eventHandler = handleEvent, .drawFn = draw };
+        return .{ .userdata = self, .captureHandler = if (self.paste_probe) capture else null, .eventHandler = handleEvent, .drawFn = draw };
+    }
+
+    fn capture(ptr: *anyopaque, ctx: *vxfw.EventContext, event: vxfw.Event) !void {
+        const self: *Model = @ptrCast(@alignCast(ptr));
+        switch (event) {
+            .paste_start => std.debug.print("fixture:paste-start\n", .{}),
+            .paste_end => std.debug.print("fixture:paste-end:{s}\n", .{self.editor.text()}),
+            .focus_out => std.debug.print("fixture:paste-blur\n", .{}),
+            .key_press => |key| {
+                if (key.mods.ctrl and key.codepoint == 'c') std.debug.print("fixture:paste-shortcut\n", .{});
+                if (key.matches('q', .{})) {
+                    self.check_termios = true;
+                    ctx.quit = true;
+                    ctx.consumeEvent();
+                }
+            },
+            else => {},
+        }
     }
 
     fn handleEvent(ptr: *anyopaque, ctx: *vxfw.EventContext, event: vxfw.Event) !void {
         const self: *Model = @ptrCast(@alignCast(ptr));
         switch (event) {
-            .init => std.debug.print("fixture:ready\n", .{}),
+            .init => {
+                if (self.paste_probe) try ctx.requestFocus(self.editor.widget());
+                std.debug.print("fixture:ready\n", .{});
+            },
             .key_press => |key| {
                 if (key.matches('q', .{})) {
                     self.check_termios = true;
@@ -55,6 +79,11 @@ const Model = struct {
 
     fn draw(ptr: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Surface {
         const self: *Model = @ptrCast(@alignCast(ptr));
+        if (self.paste_probe) {
+            const children = try ctx.arena.alloc(vxfw.SubSurface, 1);
+            children[0] = .{ .origin = .{ .row = 0, .col = 0 }, .surface = try self.editor.widget().draw(ctx) };
+            return vxfw.Surface.initWithChildren(ctx.cell_arena, self.widget(), ctx.max.size(), children);
+        }
         return .{ .size = ctx.max.size(), .widget = self.widget(), .buffer = &.{}, .children = &.{} };
     }
 };
@@ -66,7 +95,12 @@ pub fn main(init: std.process.Init) !void {
     var app: vxfw.App = try .init(init.io, gpa.allocator(), init.environ_map, &tty_buffer);
     var pipe_buffer: [16]u8 = undefined;
     var input = std.Io.File.stdin().readerStreaming(init.io, &pipe_buffer);
-    var model: Model = .{ .input = &input.interface, .output = app.tty.writer() };
+    var model: Model = .{
+        .input = &input.interface,
+        .output = app.tty.writer(),
+        .paste_probe = init.environ_map.contains("VAXIS_TEST_PASTE"),
+    };
+    model.editor = vxfw.TextArea.init(&model.editor_storage);
 
     var signal: vxfw.App.Wake = .{};
     var opts: vxfw.App.Options = .{ .clipboard = .{
