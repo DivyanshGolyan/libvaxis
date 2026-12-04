@@ -644,10 +644,15 @@ const FocusHandler = struct {
         assert(widget.eventHandler != null);
         if (self.focused_widget.eql(widget)) return;
 
+        defer resetEventState(ctx);
         ctx.phase = .at_target;
+        ctx.consume_event = false;
         try self.focused_widget.handleEvent(ctx, .focus_out);
         self.focused_widget = widget;
+        ctx.phase = .at_target;
+        ctx.consume_event = false;
         try self.focused_widget.handleEvent(ctx, .focus_in);
+        ctx.redraw = true;
     }
 
     fn handleEvent(self: *FocusHandler, ctx: *vxfw.EventContext, event: vxfw.Event) anyerror!void {
@@ -778,6 +783,130 @@ test "a focus request made while handling focus_in is applied" {
     try app.updateFocus(&ctx, &focus);
     try testing.expect(focus.focused_widget.eql(leaf.widget()));
     try testing.expectEqual(@as(?Widget, null), app.wants_focus);
+}
+
+test "focus requests redraw the cursor and route the next input batch" {
+    const testing = std.testing;
+    const Inert = struct {
+        keys: usize = 0,
+
+        fn handle(raw: *anyopaque, _: *vxfw.EventContext, event: vxfw.Event) anyerror!void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            if (event == .key_press) self.keys += 1;
+        }
+
+        fn draw(raw: *anyopaque, _: vxfw.DrawContext) Allocator.Error!vxfw.Surface {
+            return .empty(.{ .userdata = raw, .eventHandler = handle, .drawFn = draw });
+        }
+    };
+    const Root = struct {
+        target: Widget = undefined,
+        first: *vxfw.TextArea,
+        second: *vxfw.TextArea,
+        inert: Widget,
+
+        fn widget(self: *@This()) Widget {
+            return .{ .userdata = self, .captureHandler = handle, .eventHandler = handle, .drawFn = draw };
+        }
+
+        fn handle(raw: *anyopaque, ctx: *vxfw.EventContext, event: vxfw.Event) anyerror!void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            if (event == .app) {
+                const target = if (std.mem.eql(u8, event.app.name, "same")) self.widget() else self.target;
+                try ctx.requestFocus(target);
+                ctx.consumeEvent();
+            }
+        }
+
+        fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) Allocator.Error!vxfw.Surface {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            const children = try ctx.arena.alloc(vxfw.SubSurface, 3);
+            const child_ctx = ctx.withConstraints(.{}, .{ .width = 4, .height = 1 });
+            children[0] = .{ .origin = .{ .row = 0, .col = 0 }, .surface = try self.first.draw(child_ctx) };
+            children[1] = .{ .origin = .{ .row = 1, .col = 0 }, .surface = try self.second.draw(child_ctx) };
+            children[2] = .{ .origin = .{ .row = 2, .col = 0 }, .surface = try self.inert.draw(child_ctx) };
+            return .{ .size = ctx.max.size(), .widget = self.widget(), .buffer = &.{}, .children = children };
+        }
+    };
+    var env = try testing.environ.createMap(testing.allocator);
+    defer env.deinit();
+    var tty_buffer: [128]u8 = undefined;
+    var app = try App.init(testing.io, testing.allocator, &env, &tty_buffer);
+    defer app.deinit();
+    try app.vx.resize(testing.allocator, app.tty.writer(), .{ .cols = 4, .rows = 3, .x_pixel = 40, .y_pixel = 30 });
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var cells = std.heap.ArenaAllocator.init(testing.allocator);
+    defer cells.deinit();
+    var loop: EventLoop = .init(testing.io, &app.tty, &app.vx);
+    var first_buffer: [8]u8 = undefined;
+    var second_buffer: [8]u8 = undefined;
+    var first = vxfw.TextArea.init(&first_buffer);
+    var second = vxfw.TextArea.init(&second_buffer);
+    var inert: Inert = .{};
+    var root: Root = .{ .first = &first, .second = &second, .inert = .{
+        .userdata = &inert,
+        .eventHandler = Inert.handle,
+        .drawFn = Inert.draw,
+    } };
+    const widget = root.widget();
+    var mouse = MouseHandler.init(widget);
+    defer mouse.deinit(testing.allocator);
+    var focus = FocusHandler.init(testing.allocator, widget);
+    defer focus.deinit(testing.allocator);
+    const initial_surface = try app.doLayout(widget, &arena, &cells);
+    try focus.update(testing.allocator, initial_surface);
+    try app.render(initial_surface, focus.focused_widget, &cells);
+    var ctx: vxfw.EventContext = .{ .io = testing.io, .alloc = testing.allocator, .cmds = .empty, .redraw = false };
+    defer ctx.cmds.deinit(testing.allocator);
+
+    // The initial root already has focus. Requesting it again is a no-op.
+    root.target = widget;
+    try loop.postEvent(.{ .app = .{ .name = "focus" } });
+    try app.dispatchEvents(&loop, &ctx, &mouse, &focus);
+    try app.updateFocus(&ctx, &focus);
+    try testing.expect(!ctx.redraw);
+
+    const Case = struct {
+        target: Widget,
+        cursor_row: ?u16 = null,
+        send_key: bool = false,
+        second_text: []const u8 = "",
+    };
+    for ([_]Case{
+        .{ .target = root.inert, .send_key = true },
+        .{ .target = first.widget(), .cursor_row = 0 },
+        .{ .target = second.widget(), .cursor_row = 1, .send_key = true, .second_text = "x" },
+        .{ .target = widget, .second_text = "x" },
+        .{ .target = second.widget(), .cursor_row = 1, .send_key = true, .second_text = "x" },
+    }) |case| {
+        root.target = case.target;
+        if (case.target.eql(root.inert)) try loop.postEvent(.{ .app = .{ .name = "same" } });
+        if (focus.focused_widget.eql(first.widget())) {
+            // A local transaction makes TextArea consume its blur notification.
+            _ = first.apply(.beginPaste);
+        }
+        try loop.postEvent(.{ .app = .{ .name = "focus" } });
+        try app.dispatchEvents(&loop, &ctx, &mouse, &focus);
+        try app.updateFocus(&ctx, &focus);
+        try testing.expect(ctx.redraw);
+
+        ctx.redraw = false;
+        _ = arena.reset(.free_all);
+        const surface = try app.doLayout(widget, &arena, &cells);
+        try focus.update(testing.allocator, surface);
+        try app.render(surface, focus.focused_widget, &cells);
+        try testing.expectEqual(case.cursor_row != null, app.vx.screen.cursor_vis);
+        if (case.cursor_row) |row| try testing.expectEqual(row, app.vx.screen.cursor.row);
+        if (case.send_key) try loop.postEvent(.{ .key_press = .{ .codepoint = 'x', .text = "x" } });
+        try app.dispatchEvents(&loop, &ctx, &mouse, &focus);
+        try testing.expectEqualStrings("", first.text());
+        try testing.expect(first.paste_state == null);
+        try testing.expectEqualStrings(case.second_text, second.text());
+        if (case.target.eql(root.inert)) try testing.expectEqual(@as(usize, 1), inert.keys);
+        if (case.target.eql(second.widget())) second.bindings = .none;
+        ctx.redraw = false;
+    }
 }
 
 test "FocusHandler: removed focus falls back to root without calling the removed widget" {
