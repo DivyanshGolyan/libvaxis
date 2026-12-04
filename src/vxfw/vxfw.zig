@@ -381,6 +381,7 @@ pub const Surface = struct {
 
     /// A dedicated drag handle with an event handler. Sets the mouse shape over
     /// the handle and captures an unmodified left press after ancestor capture.
+    /// Non-interactive children remain part of the handle.
     /// App sends the drag and release directly to this widget with signed local
     /// coordinates. Keep widget identity unique across frames. Capture ends on
     /// release, terminal focus loss, or when this handle leaves the visible tree.

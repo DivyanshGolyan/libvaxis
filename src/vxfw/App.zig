@@ -515,7 +515,10 @@ const MouseHandler = struct {
         const mouse = self.mouse orelse return null;
         const frame = self.last_frame;
         if (mouse.row < 0 or mouse.col < 0 or mouse.row >= frame.size.height or mouse.col >= frame.size.width) return null;
-        return Grab.at(frame, .{}, .{ .col = @intCast(mouse.col), .row = @intCast(mouse.row) });
+        return switch (Grab.targetAt(frame, .{}, .{ .col = @intCast(mouse.col), .row = @intCast(mouse.row) })) {
+            .handle => |grab| grab,
+            .ordinary, .none => null,
+        };
     }
 
     fn localMouse(mouse: vaxis.Mouse, point: vxfw.Point) vaxis.Mouse {
@@ -552,22 +555,29 @@ const MouseHandler = struct {
         const Position = struct { col: i32 = 0, row: i32 = 0 };
         const Bounds = struct { start: Position = .{}, end: Position };
 
-        fn at(surface: vxfw.Surface, origin: Position, point: vxfw.Point) ?Grab {
+        const Target = union(enum) { none, ordinary, handle: Grab };
+
+        fn targetAt(surface: vxfw.Surface, origin: Position, point: vxfw.Point) Target {
             var top: ?vxfw.SubSurface = null;
             for (surface.children) |child| {
                 if (!child.containsPoint(point)) continue;
                 if (top == null or child.z_index >= top.?.z_index) top = child;
             }
-            if (top) |child| return at(child.surface, .{
-                .col = origin.col + child.origin.col,
-                .row = origin.row + child.origin.row,
-            }, .{
-                .col = @intCast(point.col - child.origin.col),
-                .row = @intCast(point.row - child.origin.row),
-            });
-            const grab_shape = surface.mouse_grab orelse return null;
-            if (surface.widget.eventHandler == null) return null;
-            return .{ .widget = surface.widget, .origin = origin, .shape = grab_shape };
+            if (top) |child| {
+                const target = targetAt(child.surface, .{
+                    .col = origin.col + child.origin.col,
+                    .row = origin.row + child.origin.row,
+                }, .{
+                    .col = @intCast(point.col - child.origin.col),
+                    .row = @intCast(point.row - child.origin.row),
+                });
+                if (target != .none) return target;
+            }
+            if (surface.widget.eventHandler != null) {
+                const shape = surface.mouse_grab orelse return .ordinary;
+                return .{ .handle = .{ .widget = surface.widget, .origin = origin, .shape = shape } };
+            }
+            return if (surface.widget.captureHandler != null) .ordinary else .none;
         }
 
         fn find(surface: vxfw.Surface, widget: Widget, origin: Position, clip: Bounds) ?Grab {
@@ -1253,12 +1263,18 @@ test "a surface drag handle owns delivery and cursor until release or cancellati
     var handle: Node = .{};
     defer handle.grabbed.deinit(testing.allocator);
     var sibling: Node = .{};
+    const label: vxfw.Text = .{ .text = "│" };
+    var decoration = [_]vxfw.SubSurface{.{ .origin = .{}, .surface = .{
+        .size = .{ .width = 1, .height = 2 },
+        .widget = label.widget(),
+        .buffer = &.{},
+    } }};
     var children = [_]vxfw.SubSurface{
         .{ .origin = .{ .row = 1, .col = 3 }, .surface = .{
             .size = .{ .width = 1, .height = 2 },
             .widget = handle.widget(),
             .buffer = &.{},
-            .children = &.{},
+            .children = &decoration,
             .mouse_grab = .@"ew-resize",
         } },
         .{ .origin = .{ .row = 0, .col = 4 }, .surface = .{
@@ -1337,6 +1353,16 @@ test "a surface drag handle owns delivery and cursor until release or cancellati
     try testing.expectEqual(6, handle.grabbed.items.len);
 
     children[0].surface.mouse_grab = .@"ew-resize";
+    var child_target: Node = .{};
+    defer child_target.grabbed.deinit(testing.allocator);
+    decoration[0].surface.widget = child_target.widget();
+    handler.commitFrame(frame);
+    try handler.handleMouse(&app, &ctx, press);
+    try testing.expectEqual(null, handler.shape());
+    try testing.expectEqual(1, child_target.ordinary);
+    try testing.expectEqual(6, handle.grabbed.items.len);
+
+    decoration[0].surface.widget = label.widget();
     children[1].origin.col = 3;
     children[1].z_index = 1;
     children[1].surface.widget.eventHandler = null;
