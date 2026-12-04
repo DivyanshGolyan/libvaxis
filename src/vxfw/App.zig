@@ -1,12 +1,33 @@
 const std = @import("std");
 const vaxis = @import("../main.zig");
 const vxfw = @import("vxfw.zig");
+const clipboard_read = @import("clipboard/Read.zig");
 
 const assert = std.debug.assert;
 
 const Allocator = std.mem.Allocator;
 
-const EventLoop = vaxis.Loop(vxfw.Event);
+const InputEvent = union(enum) {
+    key_press: vaxis.Key,
+    key_release: vaxis.Key,
+    mouse: vaxis.Mouse,
+    mouse_leave,
+    focus_in,
+    focus_out,
+    paste_start,
+    paste_end,
+    paste: []const u8,
+    clipboard_protocol: bool,
+    osc_5522: []const u8,
+    osc_5522_invalid,
+    color_report: vaxis.Color.Report,
+    color_scheme: vaxis.Color.Scheme,
+    winsize: vaxis.Winsize,
+    init,
+    app: vxfw.UserEvent,
+};
+
+const EventLoop = vaxis.Loop(InputEvent);
 const Widget = vxfw.Widget;
 
 const App = @This();
@@ -19,6 +40,7 @@ timers: std.ArrayList(vxfw.Tick),
 wants_focus: ?vxfw.Widget,
 clipboard_mode: bool = false,
 terminal_disconnected: bool = false,
+clipboard: ?Clipboard = null,
 
 /// A coalesced notification for one App.run consumer. Keep its address stable
 /// until run has returned and every notifying task has joined.
@@ -57,6 +79,23 @@ pub const Options = struct {
         userdata: *anyopaque,
         callback: *const fn (*anyopaque, *vxfw.EventContext) anyerror!void,
     } = null,
+    /// Elect the root widget to receive typed terminal clipboard paste results.
+    clipboard: ?vxfw.clipboard.Options = null,
+};
+
+const Clipboard = struct {
+    options: vxfw.clipboard.Options,
+    transaction: clipboard_read.Transaction,
+    supported: bool = false,
+    window_focused: bool = false,
+    target: ?u64 = null,
+    deadline: ?std.Io.Timestamp = null,
+
+    const idle_timeout: std.Io.Duration = .fromSeconds(5);
+
+    fn init(options: vxfw.clipboard.Options) Clipboard {
+        return .{ .options = options, .transaction = .{ .choices = options.choices } };
+    }
 };
 
 /// Create an application. We require stable pointers to do the set up, so this will create an App
@@ -122,18 +161,18 @@ fn runLoop(self: *App, widget: vxfw.Widget, opts: Options) anyerror!void {
     var loop: EventLoop = .init(self.io, tty, vx);
     if (opts.wake) |wake| loop.queue.activity = &wake.signal.activity;
     try loop.start();
+    if (opts.clipboard) |options| self.clipboard = .init(options);
     // A failed cleanup write must not turn a callback error into a disconnect.
     // On success, retain a disconnect discovered during cleanup for deinit.
     var disconnected_before_cleanup = false;
     errdefer self.terminal_disconnected = disconnected_before_cleanup;
     defer {
+        if (self.clipboard) |*clipboard| clipboard.transaction.deinit(self.allocator);
+        self.clipboard = null;
         disconnected_before_cleanup = self.terminal_disconnected;
         if (!self.terminal_disconnected) self.setClipboardMode(false) catch {};
         loop.stop();
-        while (loop.tryEvent() catch null) |event| switch (event) {
-            .osc_5522, .paste => |payload| self.allocator.free(payload),
-            else => {},
-        };
+        self.discardEvents(&loop);
     }
 
     // Send the init event
@@ -144,7 +183,7 @@ fn runLoop(self: *App, widget: vxfw.Widget, opts: Options) anyerror!void {
     vx.enterAltScreen(tty.writer()) catch |err| return self.terminalWriteError(err);
     vx.queryTerminal(tty.writer(), .fromSeconds(1)) catch |err| return self.terminalWriteError(err);
     if (vx.state.kitty_keyboard and vx.opts.kitty_keyboard_flags.disambiguate and vx.opts.kitty_keyboard_flags.report_all_as_ctl_seqs) loop.setDisambiguatedInput();
-    if (@import("builtin").os.tag != .windows) try self.clipboardOutput("\x1b[?5522$p");
+    if (self.clipboard != null and @import("builtin").os.tag != .windows) try self.clipboardOutput("\x1b[?5522$p");
     vx.setBracketedPaste(tty.writer(), true) catch |err| return self.terminalWriteError(err);
     vx.subscribeToColorSchemeUpdates(tty.writer()) catch |err| return self.terminalWriteError(err);
 
@@ -212,6 +251,9 @@ fn runLoop(self: *App, widget: vxfw.Widget, opts: Options) anyerror!void {
         };
 
         try self.checkTimers(&ctx, if (opts.wake != null) loop.queue.buf.len else self.timers.items.len);
+        if (ctx.quit) return;
+        try self.expireClipboard(&ctx, widget);
+        if (ctx.quit) return;
         try self.dispatchEvents(&loop, &ctx, &mouse_handler, &focus_handler);
         if (notified and !ctx.quit) {
             ctx.phase = .at_target;
@@ -225,6 +267,7 @@ fn runLoop(self: *App, widget: vxfw.Widget, opts: Options) anyerror!void {
 
         // Check if we should quit
         if (ctx.quit) return;
+        try self.syncClipboard(widget);
 
         // Check if we need a redraw
         if (!ctx.redraw) continue;
@@ -258,6 +301,7 @@ fn runLoop(self: *App, widget: vxfw.Widget, opts: Options) anyerror!void {
         mouse_handler.commitFrame(surface);
         // Update the focus handler list
         try focus_handler.update(self.allocator, surface);
+        try self.syncClipboard(widget);
         const legacy_mouse_shape = self.vx.screen.mouse_shape;
         defer self.vx.setMouseShape(legacy_mouse_shape);
         if (mouse_handler.shape()) |shape| self.vx.setMouseShape(shape);
@@ -301,36 +345,39 @@ fn dispatchEvents(
         }) orelse break;
         defer resetEventState(ctx);
         switch (event) {
-            .key_press => {
-                try focus_handler.handleEvent(ctx, event);
-                try self.handleCommand(&ctx.cmds);
-            },
             .focus_out => {
+                if (self.clipboard) |*clipboard| clipboard.window_focused = false;
                 try mouse_handler.mouseExit(self, ctx);
                 try focus_handler.handleEvent(ctx, .focus_out);
                 try self.handleCommand(&ctx.cmds);
             },
             .focus_in => {
+                if (self.clipboard) |*clipboard| clipboard.window_focused = true;
                 try focus_handler.handleEvent(ctx, .focus_in);
                 try self.handleCommand(&ctx.cmds);
             },
             .mouse => |mouse| try mouse_handler.handleMouse(self, ctx, mouse),
-            .clipboard_protocol, .osc_5522, .osc_5522_invalid => {
-                defer if (event == .osc_5522) self.allocator.free(event.osc_5522);
-                ctx.phase = .at_target;
-                try focus_handler.root.handleEvent(ctx, event);
-                try self.handleCommand(&ctx.cmds);
+            .clipboard_protocol => |supported| if (self.clipboard) |*clipboard| {
+                clipboard.supported = supported;
+            },
+            .osc_5522 => |payload| {
+                defer self.allocator.free(payload);
+                try self.clipboardFrame(ctx, focus_handler.root, payload);
+            },
+            .osc_5522_invalid => if (self.clipboard) |*clipboard| {
+                clipboard.transaction.invalidFrame(self.allocator);
             },
             .winsize => |ws| {
                 self.vx.resize(self.allocator, self.tty.writer(), ws) catch |err| return self.terminalWriteError(err);
                 ctx.redraw = true;
             },
-            else => {
-                try focus_handler.handleEvent(ctx, event);
+            inline else => |value, tag| {
+                try focus_handler.handleEvent(ctx, @unionInit(vxfw.Event, @tagName(tag), value));
                 try self.handleCommand(&ctx.cmds);
             },
         }
         if (ctx.quit) return;
+        try self.syncClipboard(focus_handler.root);
     }
 }
 
@@ -389,6 +436,58 @@ fn addTick(self: *App, tick: vxfw.Tick) Allocator.Error!void {
     std.sort.insertion(vxfw.Tick, self.timers.items, {}, vxfw.Tick.lessThan);
 }
 
+fn syncClipboard(self: *App, root: Widget) anyerror!void {
+    const clipboard = if (self.clipboard) |*state| state else return;
+    const target = if (clipboard.supported and clipboard.window_focused) clipboard.options.currentTarget(root) else null;
+    if (target != clipboard.target) {
+        clipboard.transaction.abort(self.allocator);
+        clipboard.target = target;
+    }
+    try self.setClipboardMode(target != null);
+}
+
+fn clipboardFrame(self: *App, ctx: *vxfw.EventContext, root: Widget, payload: []const u8) !void {
+    const clipboard = if (self.clipboard) |*state| state else return;
+    try self.expireClipboard(ctx, root);
+    if (ctx.quit) return;
+    const effect = clipboard.transaction.receive(self.allocator, payload, clipboard.target);
+    clipboard.deadline = if (clipboard.transaction.pending())
+        std.Io.Timestamp.now(self.io, .awake).addDuration(Clipboard.idle_timeout)
+    else
+        null;
+    if (effect) |action| switch (action) {
+        .read => |request| try self.clipboardOutput(request.bytes()),
+        .deliver => |result| try self.deliverClipboard(ctx, root, result),
+    };
+}
+
+fn expireClipboard(self: *App, ctx: *vxfw.EventContext, root: Widget) !void {
+    const clipboard = if (self.clipboard) |*state| state else return;
+    try self.syncClipboard(root);
+    const deadline = clipboard.deadline orelse return;
+    if (std.Io.Timestamp.now(self.io, .awake).nanoseconds < deadline.nanoseconds) return;
+    clipboard.deadline = null;
+    if (clipboard.transaction.expire(self.allocator, clipboard.target)) |effect| {
+        try self.deliverClipboard(ctx, root, effect.deliver);
+        if (!ctx.quit) try self.syncClipboard(root);
+    }
+}
+
+fn deliverClipboard(self: *App, ctx: *vxfw.EventContext, root: Widget, result: vxfw.clipboard.Result) !void {
+    var delivery = result;
+    defer switch (delivery.outcome) {
+        .text => |bytes| self.allocator.free(bytes),
+        .image => if (delivery.takeImage()) |bytes| self.allocator.free(bytes),
+        .delegated, .failure => {},
+    };
+    try self.syncClipboard(root);
+    if (delivery.generation != self.clipboard.?.target) return;
+    defer resetEventState(ctx);
+    ctx.phase = .at_target;
+    try root.handleEvent(ctx, .{ .clipboard_read = &delivery });
+    try self.handleCommand(&ctx.cmds);
+}
+
 fn setClipboardMode(self: *App, enabled: bool) anyerror!void {
     if (self.clipboard_mode == enabled) return;
     // Reset on exit even if enabling failed after a partial TTY write.
@@ -401,6 +500,13 @@ fn clipboardOutput(self: *App, bytes: []const u8) anyerror!void {
     const writer = self.tty.writer();
     writer.writeAll(bytes) catch |err| return self.terminalWriteError(err);
     writer.flush() catch |err| return self.terminalWriteError(err);
+}
+
+fn discardEvents(self: *App, loop: *EventLoop) void {
+    while (loop.tryEvent() catch null) |event| switch (event) {
+        .osc_5522, .paste => |payload| self.allocator.free(payload),
+        else => {},
+    };
 }
 
 fn handleCommand(self: *App, cmds: *vxfw.CommandList) anyerror!void {
@@ -420,8 +526,6 @@ fn handleCommand(self: *App, cmds: *vxfw.CommandList) anyerror!void {
                     }
                 };
             },
-            .clipboard_mode => |enabled| try self.setClipboardMode(enabled),
-            .clipboard_output => |output| try self.clipboardOutput(output.bytes()),
             .set_title => |title| {
                 self.vx.setTitle(self.tty.writer(), title) catch |err| {
                     const classified = self.terminalWriteError(err);
@@ -471,6 +575,10 @@ fn waitTimeout(self: *App, redraw_deadline: ?std.Io.Timestamp) std.Io.Timeout {
         if (deadline == null or timer.deadline.nanoseconds < deadline.?.nanoseconds)
             deadline = timer.deadline;
     }
+    if (self.clipboard) |*clipboard| if (clipboard.deadline) |clipboard_deadline| {
+        if (deadline == null or clipboard_deadline.nanoseconds < deadline.?.nanoseconds)
+            deadline = clipboard_deadline;
+    };
     return if (deadline) |ts| .{ .deadline = .{ .raw = ts, .clock = .awake } } else .none;
 }
 
@@ -1184,7 +1292,7 @@ test "event dispatch unlocks before handlers and yields a continuously replenish
                     self.loop.queue.mutex.unlock(testing.io);
                     self.keys += 1;
                     if (self.keys > 512) return error.UnboundedBatch;
-                    try self.loop.postEvent(event);
+                    try self.loop.postEvent(.{ .key_press = event.key_press });
                     ctx.redraw = true;
                 },
                 .tick => self.ticks += 1,
@@ -1721,59 +1829,253 @@ test {
     std.testing.refAllDecls(@This());
 }
 
-test "SUI-128 OSC 5522 transport dispatches copied frames and reports only to the App root" {
+test "SUI-128 OSC 5522 transport delivers copied frames only to the current App root" {
     const testing = std.testing;
     const Observe = struct {
-        capability: ?bool = null,
-        frames: usize = 0,
+        generation: u64 = 38,
+        deliveries: usize = 0,
+
+        fn target(root_widget: Widget) ?u64 {
+            const self: *const @This() = @ptrCast(@alignCast(root_widget.userdata));
+            return self.generation;
+        }
 
         fn root(raw: *anyopaque, ctx: *vxfw.EventContext, event: vxfw.Event) !void {
             const self: *@This() = @ptrCast(@alignCast(raw));
             try testing.expectEqual(vxfw.EventContext.Phase.at_target, ctx.phase);
-            switch (event) {
-                .clipboard_protocol => |supported| self.capability = supported,
-                .osc_5522 => |payload| {
-                    const expected = [_][]const u8{ "first", "second" };
-                    try testing.expectEqualStrings(expected[self.frames], payload);
-                    self.frames += 1;
-                },
-                else => return error.UnexpectedEvent,
-            }
+            if (event != .clipboard_read) return error.UnexpectedRootEvent;
+            const result = event.clipboard_read;
+            try testing.expectEqual(self.generation, result.generation);
+            try testing.expectEqualStrings("copied packet", result.outcome.text);
+            self.deliveries += 1;
         }
 
-        fn child(_: *anyopaque, _: *vxfw.EventContext, _: vxfw.Event) !void {
-            return error.UnexpectedChildEvent;
+        fn child(raw: *anyopaque, ctx: *vxfw.EventContext, event: vxfw.Event) !void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            switch (event) {
+                .focus_out, .focus_in => {},
+                .key_press => self.generation += 1,
+                else => return error.UnexpectedChildEvent,
+            }
+            ctx.consumeEvent();
+        }
+
+        fn drawChild(_: *anyopaque, _: vxfw.DrawContext) Allocator.Error!vxfw.Surface {
+            unreachable;
         }
 
         fn draw(_: *anyopaque, _: vxfw.DrawContext) Allocator.Error!vxfw.Surface {
             unreachable;
         }
     };
-    var observed: Observe = .{};
-    const root: Widget = .{ .userdata = &observed, .eventHandler = Observe.root, .drawFn = Observe.draw };
-    var child_data: u8 = 0;
-    const child: Widget = .{ .userdata = &child_data, .eventHandler = Observe.child, .drawFn = Observe.draw };
-    var mouse = MouseHandler.init(root);
-    defer mouse.deinit(testing.allocator);
-    var focus = FocusHandler.init(testing.allocator, root);
-    defer focus.deinit(testing.allocator);
-    focus.focused_widget = child;
-    try focus.path_to_focused.appendSlice(testing.allocator, &.{ root, child });
-    var ctx: vxfw.EventContext = .{ .io = testing.io, .alloc = testing.allocator, .cmds = .empty };
-    defer ctx.cmds.deinit(testing.allocator);
-
-    var app: App = .{ .io = testing.io, .allocator = testing.allocator, .tty = undefined, .vx = undefined, .timers = .empty, .wants_focus = null };
-    var loop: EventLoop = .init(testing.io, &app.tty, &app.vx);
-    var osc: vaxis.Parser.Osc5522 = .{};
-    var parser: vaxis.Parser = .{ .osc_5522 = &osc };
-    var cache: vaxis.GraphemeCache = .{};
-    for ([_][]const u8{ "\x1b[?5522;2$y", "\x1b]5522;first\x07", "\x1b]5522;second\x07" }) |input| {
-        const event = (try parser.parse(input, null)).event.?;
-        try vaxis.loop.handleEventGeneric(&loop, &app.vx, &cache, vxfw.Event, event, testing.allocator);
+    const choices: []const vxfw.clipboard.Choice = &.{.{ .read = .{ .mime = .text, .max_bytes = 32 } }};
+    const Scenario = enum { current, destination_changed, window_blurred };
+    for (std.enums.values(Scenario)) |scenario| {
+        var observed: Observe = .{};
+        const root: Widget = .{ .userdata = &observed, .eventHandler = Observe.root, .drawFn = Observe.draw };
+        const child: Widget = .{ .userdata = &observed, .eventHandler = Observe.child, .drawFn = Observe.drawChild };
+        var mouse = MouseHandler.init(root);
+        defer mouse.deinit(testing.allocator);
+        var focus = FocusHandler.init(testing.allocator, root);
+        defer focus.deinit(testing.allocator);
+        focus.focused_widget = child;
+        try focus.path_to_focused.appendSlice(testing.allocator, &.{ root, child });
+        var ctx: vxfw.EventContext = .{ .io = testing.io, .alloc = testing.allocator, .cmds = .empty };
+        defer ctx.cmds.deinit(testing.allocator);
+        var output: [128]u8 = undefined;
+        var state: Clipboard = .init(.{ .currentTarget = Observe.target, .choices = choices });
+        state.window_focused = true;
+        var app: App = .{
+            .io = testing.io,
+            .allocator = testing.allocator,
+            .tty = try .init(testing.io, &output),
+            .vx = undefined,
+            .timers = .empty,
+            .wants_focus = null,
+            .clipboard = state,
+        };
+        defer app.tty.deinit();
+        defer app.clipboard.?.transaction.deinit(testing.allocator);
+        var loop: EventLoop = .init(testing.io, &app.tty, &app.vx);
+        defer app.discardEvents(&loop);
+        var osc: vaxis.Parser.Osc5522 = .{};
+        var parser: vaxis.Parser = .{ .osc_5522 = &osc };
+        var cache: vaxis.GraphemeCache = .{};
+        for ([_][]const u8{
+            "\x1b[?5522;2$y",
+            "\x1b]5522;type=read:status=OK:pw=dG9rZW4=\x07",
+            "\x1b]5522;type=read:status=DATA:mime=Lg==;dGV4dC9wbGFpbg==\x07",
+            "\x1b]5522;type=read:status=DONE\x07",
+            "\x1b]5522;type=read:status=OK:id=1\x07",
+            "\x1b]5522;type=read:status=DATA:id=1:mime=dGV4dC9wbGFpbg==;Y29waWVkIHBhY2tldA==\x07",
+        }) |input| {
+            const event = (try parser.parse(input, null)).event.?;
+            try vaxis.loop.handleEventGeneric(&loop, &app.vx, &cache, InputEvent, event, testing.allocator);
+        }
+        switch (scenario) {
+            .current => {},
+            .destination_changed => try loop.postEvent(.{ .key_press = .{ .codepoint = 'x' } }),
+            .window_blurred => {
+                try loop.postEvent(.focus_out);
+                try loop.postEvent(.focus_in);
+            },
+        }
+        const done = (try parser.parse("\x1b]5522;type=read:status=DONE:id=1\x07", null)).event.?;
+        try vaxis.loop.handleEventGeneric(&loop, &app.vx, &cache, InputEvent, done, testing.allocator);
+        try app.dispatchEvents(&loop, &ctx, &mouse, &focus);
+        try testing.expectEqual(@as(usize, @intFromBool(scenario == .current)), observed.deliveries);
+        try testing.expect(!app.clipboard.?.transaction.pending());
+        try testing.expect(app.clipboard_mode);
+        try app.setClipboardMode(false);
+        if (@import("builtin").os.tag == .linux) {
+            const enable = "\x1b[?5522h";
+            const disable = "\x1b[?5522l";
+            const writes = app.tty.tty_writer.written();
+            try testing.expect(std.mem.startsWith(u8, writes, enable));
+            try testing.expect(std.mem.endsWith(u8, writes, disable));
+            try testing.expectEqual(@as(usize, if (scenario == .window_blurred) 2 else 1), std.mem.count(u8, writes, disable));
+        }
     }
-    try app.dispatchEvents(&loop, &ctx, &mouse, &focus);
-    try testing.expectEqual(@as(?bool, true), observed.capability);
-    try testing.expectEqual(2, observed.frames);
+}
+
+test "SUI-147 OSC 5522 clipboard expiry follows the latest frame deadline" {
+    const testing = std.testing;
+    const Observe = struct {
+        var time: i96 = 0;
+        starts: usize = 0,
+        expired: usize = 0,
+
+        fn now(userdata: ?*anyopaque, clock: std.Io.Clock) std.Io.Timestamp {
+            if (clock != .awake) return testing.io.vtable.now(userdata, clock);
+            return .fromNanoseconds(time);
+        }
+
+        fn target(_: Widget) ?u64 {
+            return 17;
+        }
+
+        fn handle(raw: *anyopaque, _: *vxfw.EventContext, event: vxfw.Event) !void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            const read = event.clipboard_read;
+            try testing.expectEqual(@as(u64, 17), read.generation);
+            switch (read.outcome) {
+                .text => |bytes| {
+                    try testing.expectEqualStrings("x", bytes);
+                    self.starts += 1;
+                },
+                .failure => |failure| {
+                    try testing.expectEqual(.timed_out, failure);
+                    self.expired += 1;
+                },
+                else => return error.UnexpectedClipboardResult,
+            }
+        }
+
+        fn draw(_: *anyopaque, _: vxfw.DrawContext) Allocator.Error!vxfw.Surface {
+            unreachable;
+        }
+    };
+    var vtable = testing.io.vtable.*;
+    vtable.now = Observe.now;
+    var io = testing.io;
+    io.vtable = &vtable;
+    const choices: []const vxfw.clipboard.Choice = &.{.{ .read = .{ .mime = .text, .max_bytes = 8 } }};
+    for ([_]i96{ -1, 0, 1 }) |offset| {
+        var observed: Observe = .{};
+        const root: Widget = .{ .userdata = &observed, .eventHandler = Observe.handle, .drawFn = Observe.draw };
+        var ctx: vxfw.EventContext = .{ .io = io, .alloc = testing.allocator, .cmds = .empty };
+        defer ctx.cmds.deinit(testing.allocator);
+        var output: [128]u8 = undefined;
+        var state: Clipboard = .init(.{ .currentTarget = Observe.target, .choices = choices });
+        state.window_focused = true;
+        state.supported = true;
+        var app: App = .{
+            .io = io,
+            .allocator = testing.allocator,
+            .tty = try .init(io, &output),
+            .vx = undefined,
+            .timers = .empty,
+            .wants_focus = null,
+            .clipboard = state,
+        };
+        defer app.tty.deinit();
+        defer app.clipboard.?.transaction.deinit(testing.allocator);
+        Observe.time = 100 * std.time.ns_per_s;
+        for ([_][]const u8{
+            "type=read:status=OK:pw=dG9rZW4=",
+            "type=read:status=DATA:mime=Lg==;dGV4dC9wbGFpbg==",
+            "type=read:status=DONE",
+            "type=read:status=OK:id=1",
+        }) |frame| {
+            Observe.time += 100 * std.time.ns_per_ms;
+            try app.clipboardFrame(&ctx, root, frame);
+        }
+        const expires_at = Observe.time + 5 * std.time.ns_per_s;
+        try testing.expectEqual(std.Io.Timeout{ .deadline = .{ .raw = .fromNanoseconds(expires_at), .clock = .awake } }, app.waitTimeout(null));
+        try testing.expectEqual(std.Io.Timeout{ .deadline = .{ .raw = .fromNanoseconds(expires_at - 1), .clock = .awake } }, app.waitTimeout(.fromNanoseconds(expires_at - 1)));
+        Observe.time += 5 * std.time.ns_per_s + offset;
+        try app.expireClipboard(&ctx, root);
+        try testing.expectEqual(@as(usize, @intFromBool(offset >= 0)), observed.expired);
+        try app.clipboardFrame(&ctx, root, "type=read:status=DATA:id=1:mime=dGV4dC9wbGFpbg==;eA==");
+        try app.clipboardFrame(&ctx, root, "type=read:status=DONE:id=1");
+        try testing.expectEqual(@as(usize, @intFromBool(offset < 0)), observed.starts);
+        try testing.expectEqual(std.Io.Timeout.none, app.waitTimeout(null));
+        Observe.time += 6 * std.time.ns_per_s;
+        try app.expireClipboard(&ctx, root);
+        try testing.expectEqual(@as(usize, @intFromBool(offset >= 0)), observed.expired);
+    }
+}
+
+test "OSC 5522 clipboard settles unclaimed buffers when the receiver returns an error" {
+    const testing = std.testing;
+    const Receiver = struct {
+        adopt: bool,
+        adopted: ?[]u8 = null,
+
+        fn target(_: Widget) ?u64 {
+            return 1;
+        }
+
+        fn handle(raw: *anyopaque, _: *vxfw.EventContext, event: vxfw.Event) !void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            const result = event.clipboard_read;
+            if (self.adopt) {
+                self.adopted = result.takeImage() orelse return error.MissingImage;
+                try testing.expectEqual(null, result.takeImage());
+            }
+            return error.HandlerFailed;
+        }
+
+        fn draw(_: *anyopaque, _: vxfw.DrawContext) Allocator.Error!vxfw.Surface {
+            unreachable;
+        }
+    };
+    for ([_]bool{ false, true }) |adopt| {
+        var receiver: Receiver = .{ .adopt = adopt };
+        defer if (receiver.adopted) |bytes| testing.allocator.free(bytes);
+        const root: Widget = .{ .userdata = &receiver, .eventHandler = Receiver.handle, .drawFn = Receiver.draw };
+        var ctx: vxfw.EventContext = .{ .io = testing.io, .alloc = testing.allocator, .cmds = .empty };
+        defer ctx.cmds.deinit(testing.allocator);
+        var state: Clipboard = .init(.{ .currentTarget = Receiver.target, .choices = &.{} });
+        state.window_focused = true;
+        state.supported = true;
+        var app: App = .{
+            .io = testing.io,
+            .allocator = testing.allocator,
+            .tty = undefined,
+            .vx = undefined,
+            .timers = .empty,
+            .wants_focus = null,
+            .clipboard_mode = true,
+            .clipboard = state,
+        };
+        const bytes = try testing.allocator.dupe(u8, "image");
+        try testing.expectError(error.HandlerFailed, app.deliverClipboard(&ctx, root, .{
+            .generation = 1,
+            .outcome = .{ .image = .{ .mime = .png, .bytes = bytes } },
+        }));
+        if (adopt) try testing.expectEqualStrings("image", receiver.adopted.?);
+    }
 }
 
 test "wakeable run coalesces notifications, services timers, and draws at the pending deadline" {
