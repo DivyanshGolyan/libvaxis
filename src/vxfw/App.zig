@@ -169,9 +169,12 @@ pub fn run(self: *App, widget: vxfw.Widget, opts: Options) anyerror!void {
         };
 
         // Store the last frame
-        mouse_handler.last_frame = surface;
+        mouse_handler.commitFrame(surface);
         // Update the focus handler list
         try focus_handler.update(self.allocator, surface);
+        const legacy_mouse_shape = self.vx.screen.mouse_shape;
+        defer self.vx.setMouseShape(legacy_mouse_shape);
+        if (mouse_handler.shape()) |shape| self.vx.setMouseShape(shape);
         try self.render(surface, focus_handler.focused_widget, &cell_arena);
     }
 }
@@ -380,6 +383,8 @@ const MouseHandler = struct {
     last_frame: vxfw.Surface,
     last_hit_list: []vxfw.HitResult,
     mouse: ?vaxis.Mouse,
+    hover_shape: ?vaxis.Mouse.Shape = null,
+    grab: ?Grab = null,
 
     fn init(root: Widget) MouseHandler {
         return .{
@@ -398,6 +403,29 @@ const MouseHandler = struct {
         gpa.free(self.last_hit_list);
     }
 
+    fn hitTest(
+        surface: vxfw.Surface,
+        allocator: Allocator,
+        hits: *std.ArrayList(vxfw.HitResult),
+        mouse: vaxis.Mouse,
+    ) Allocator.Error!void {
+        if (mouse.row < 0 or mouse.col < 0 or mouse.row >= surface.size.height or mouse.col >= surface.size.width) return;
+        try surface.hitTest(allocator, hits, .{ .row = @intCast(mouse.row), .col = @intCast(mouse.col) });
+    }
+
+    fn shape(self: MouseHandler) ?vaxis.Mouse.Shape {
+        return if (self.grab) |grab| grab.shape else self.hover_shape;
+    }
+
+    fn commitFrame(self: *MouseHandler, surface: vxfw.Surface) void {
+        self.last_frame = surface;
+        if (self.grab) |grab| {
+            self.grab = Grab.find(surface, grab.widget, .{}, .{ .end = .{ .col = surface.size.width, .row = surface.size.height } });
+        }
+        const hover = self.hoverGrab();
+        self.hover_shape = if (hover) |grab| grab.shape else null;
+    }
+
     fn updateMouse(
         self: *MouseHandler,
         app: *App,
@@ -405,174 +433,163 @@ const MouseHandler = struct {
         ctx: *vxfw.EventContext,
     ) anyerror!void {
         const mouse = self.mouse orelse return;
-        // For mouse events we store the last frame and use that for hit testing
-        const last_frame = surface;
-
         var hits: std.ArrayList(vxfw.HitResult) = .empty;
         defer hits.deinit(app.allocator);
-        if (mouse.row >= 0 and mouse.col >= 0) {
-            const sub: vxfw.SubSurface = .{
-                .origin = .{ .row = 0, .col = 0 },
-                .surface = last_frame,
-                .z_index = 0,
-            };
-            const mouse_point: vxfw.Point = .{
-                .row = @intCast(mouse.row),
-                .col = @intCast(mouse.col),
-            };
-            if (sub.containsPoint(mouse_point)) {
-                try last_frame.hitTest(app.allocator, &hits, mouse_point);
-            }
-        }
+        try hitTest(surface, app.allocator, &hits, mouse);
+        try self.notifyHover(app, ctx, hits.items);
+    }
 
-        // We store the hit list from the last mouse event to determine mouse_enter and mouse_leave
-        // events. If list a is the previous hit list, and list b is the current hit list:
-        // - Widgets in a but not in b get a mouse_leave event
-        // - Widgets in b but not in a get a mouse_enter event
-        // - Widgets in both receive nothing
-        const a = self.last_hit_list;
-        const b = hits.items;
-
-        // Find widgets in a but not b
-        for (a) |a_item| {
-            const a_widget = a_item.widget;
-            for (b) |b_item| {
-                const b_widget = b_item.widget;
-                if (a_widget.eql(b_widget)) break;
+    fn notifyHover(self: *MouseHandler, app: *App, ctx: *vxfw.EventContext, hits: []const vxfw.HitResult) anyerror!void {
+        for (self.last_hit_list) |old| {
+            if (old.mouse_grab != null) continue;
+            for (hits) |hit| {
+                if (old.widget.eql(hit.widget)) break;
             } else {
-                // a_item is not in b
-                try a_widget.handleEvent(ctx, .mouse_leave);
+                try old.widget.handleEvent(ctx, .mouse_leave);
                 try app.handleCommand(&ctx.cmds);
             }
         }
-
-        // Widgets in b but not in a
-        for (b) |b_item| {
-            const b_widget = b_item.widget;
-            for (a) |a_item| {
-                const a_widget = a_item.widget;
-                if (b_widget.eql(a_widget)) break;
+        for (hits) |hit| {
+            if (hit.mouse_grab != null) continue;
+            for (self.last_hit_list) |old| {
+                if (hit.widget.eql(old.widget)) break;
             } else {
-                // b_item is not in a.
-                try b_widget.handleEvent(ctx, .mouse_enter);
+                try hit.widget.handleEvent(ctx, .mouse_enter);
                 try app.handleCommand(&ctx.cmds);
             }
         }
-
-        // Store a copy of this hit list for next frame
+        const next = try app.allocator.dupe(vxfw.HitResult, hits);
         app.allocator.free(self.last_hit_list);
-        self.last_hit_list = try app.allocator.dupe(vxfw.HitResult, hits.items);
+        self.last_hit_list = next;
     }
 
     fn handleMouse(self: *MouseHandler, app: *App, ctx: *vxfw.EventContext, mouse: vaxis.Mouse) anyerror!void {
-        // For mouse events we store the last frame and use that for hit testing
-        const last_frame = self.last_frame;
+        const previous_shape = self.shape();
+        defer if (previous_shape != self.shape()) {
+            ctx.redraw = true;
+        };
         self.mouse = mouse;
 
         var hits: std.ArrayList(vxfw.HitResult) = .empty;
         defer hits.deinit(app.allocator);
-        if (mouse.row >= 0 and mouse.col >= 0) {
-            const sub: vxfw.SubSurface = .{
-                .origin = .{ .row = 0, .col = 0 },
-                .surface = last_frame,
-                .z_index = 0,
-            };
-            const mouse_point: vxfw.Point = .{
-                .row = @intCast(mouse.row),
-                .col = @intCast(mouse.col),
-            };
-            if (sub.containsPoint(mouse_point)) {
-                try last_frame.hitTest(app.allocator, &hits, mouse_point);
-            }
-        }
+        try hitTest(self.last_frame, app.allocator, &hits, mouse);
+        try self.notifyHover(app, ctx, hits.items);
+        const hover = self.hoverGrab();
+        self.hover_shape = if (hover) |grab| grab.shape else null;
 
-        // Handle mouse_enter and mouse_leave events
-        {
-            // We store the hit list from the last mouse event to determine mouse_enter and mouse_leave
-            // events. If list a is the previous hit list, and list b is the current hit list:
-            // - Widgets in a but not in b get a mouse_leave event
-            // - Widgets in b but not in a get a mouse_enter event
-            // - Widgets in both receive nothing
-            const a = self.last_hit_list;
-            const b = hits.items;
-
-            // Find widgets in a but not b
-            for (a) |a_item| {
-                const a_widget = a_item.widget;
-                for (b) |b_item| {
-                    const b_widget = b_item.widget;
-                    if (a_widget.eql(b_widget)) break;
-                } else {
-                    // a_item is not in b
-                    try a_widget.handleEvent(ctx, .mouse_leave);
-                    try app.handleCommand(&ctx.cmds);
-                }
-            }
-
-            // Widgets in b but not in a
-            for (b) |b_item| {
-                const b_widget = b_item.widget;
-                for (a) |a_item| {
-                    const a_widget = a_item.widget;
-                    if (b_widget.eql(a_widget)) break;
-                } else {
-                    // b_item is not in a.
-                    try b_widget.handleEvent(ctx, .mouse_enter);
-                    try app.handleCommand(&ctx.cmds);
-                }
-            }
-
-            // Store a copy of this hit list for next frame
-            app.allocator.free(self.last_hit_list);
-            self.last_hit_list = try app.allocator.dupe(vxfw.HitResult, hits.items);
+        if (self.grab) |grab| {
+            if (mouse.type == .release and (mouse.button == .left or mouse.button == .none)) self.grab = null;
+            return deliverGrab(grab, app, ctx, mouse);
         }
 
         const target = hits.pop() orelse return;
 
-        // capturing phase
         ctx.phase = .capturing;
         for (hits.items) |item| {
-            var m_local = mouse;
-            m_local.col = @intCast(item.local.col);
-            m_local.row = @intCast(item.local.row);
-            try item.widget.captureEvent(ctx, .{ .mouse = m_local });
+            try item.widget.captureEvent(ctx, .{ .mouse = localMouse(mouse, item.local) });
             try app.handleCommand(&ctx.cmds);
-
             if (ctx.consume_event) return;
         }
 
-        // target phase
+        if (hover) |grab| {
+            if (grab.widget.eql(target.widget) and mouse.type == .press and mouse.button == .left and std.meta.eql(mouse.mods, vaxis.Mouse.Modifiers{})) {
+                self.grab = grab;
+                return deliverGrab(grab, app, ctx, mouse);
+            }
+        }
+
         ctx.phase = .at_target;
-        {
-            var m_local = mouse;
-            m_local.col = @intCast(target.local.col);
-            m_local.row = @intCast(target.local.row);
-            try target.widget.handleEvent(ctx, .{ .mouse = m_local });
-            try app.handleCommand(&ctx.cmds);
+        try target.widget.handleEvent(ctx, .{ .mouse = localMouse(mouse, target.local) });
+        try app.handleCommand(&ctx.cmds);
+        if (ctx.consume_event) return;
 
-            if (ctx.consume_event) return;
-        }
-
-        // Bubbling phase
         ctx.phase = .bubbling;
         while (hits.pop()) |item| {
-            var m_local = mouse;
-            m_local.col = @intCast(item.local.col);
-            m_local.row = @intCast(item.local.row);
-            try item.widget.handleEvent(ctx, .{ .mouse = m_local });
+            try item.widget.handleEvent(ctx, .{ .mouse = localMouse(mouse, item.local) });
             try app.handleCommand(&ctx.cmds);
-
             if (ctx.consume_event) return;
         }
     }
 
-    /// sends .mouse_leave to all of the widgets from the last_hit_list
-    fn mouseExit(self: *MouseHandler, app: *App, ctx: *vxfw.EventContext) anyerror!void {
-        for (self.last_hit_list) |item| {
-            try item.widget.handleEvent(ctx, .mouse_leave);
-            try app.handleCommand(&ctx.cmds);
-        }
+    fn hoverGrab(self: MouseHandler) ?Grab {
+        const mouse = self.mouse orelse return null;
+        const frame = self.last_frame;
+        if (mouse.row < 0 or mouse.col < 0 or mouse.row >= frame.size.height or mouse.col >= frame.size.width) return null;
+        return Grab.at(frame, .{}, .{ .col = @intCast(mouse.col), .row = @intCast(mouse.row) });
     }
+
+    fn localMouse(mouse: vaxis.Mouse, point: vxfw.Point) vaxis.Mouse {
+        var local = mouse;
+        local.col = std.math.lossyCast(i16, point.col);
+        local.row = std.math.lossyCast(i16, point.row);
+        return local;
+    }
+
+    fn deliverGrab(grab: Grab, app: *App, ctx: *vxfw.EventContext, mouse: vaxis.Mouse) anyerror!void {
+        var local = mouse;
+        local.col = std.math.lossyCast(i16, @as(i32, mouse.col) - grab.origin.col);
+        local.row = std.math.lossyCast(i16, @as(i32, mouse.row) - grab.origin.row);
+        ctx.phase = .at_target;
+        ctx.mouse_grabbed = true;
+        defer ctx.mouse_grabbed = false;
+        try grab.widget.handleEvent(ctx, .{ .mouse = local });
+        try app.handleCommand(&ctx.cmds);
+    }
+
+    fn mouseExit(self: *MouseHandler, app: *App, ctx: *vxfw.EventContext) anyerror!void {
+        if (self.shape() != null) ctx.redraw = true;
+        self.mouse = null;
+        self.grab = null;
+        self.hover_shape = null;
+        try self.notifyHover(app, ctx, &.{});
+    }
+
+    const Grab = struct {
+        widget: Widget,
+        origin: Position,
+        shape: vaxis.Mouse.Shape,
+
+        const Position = struct { col: i32 = 0, row: i32 = 0 };
+        const Bounds = struct { start: Position = .{}, end: Position };
+
+        fn at(surface: vxfw.Surface, origin: Position, point: vxfw.Point) ?Grab {
+            var top: ?vxfw.SubSurface = null;
+            for (surface.children) |child| {
+                if (!child.containsPoint(point)) continue;
+                if (top == null or child.z_index >= top.?.z_index) top = child;
+            }
+            if (top) |child| return at(child.surface, .{
+                .col = origin.col + child.origin.col,
+                .row = origin.row + child.origin.row,
+            }, .{
+                .col = @intCast(point.col - child.origin.col),
+                .row = @intCast(point.row - child.origin.row),
+            });
+            const grab_shape = surface.mouse_grab orelse return null;
+            if (surface.widget.eventHandler == null) return null;
+            return .{ .widget = surface.widget, .origin = origin, .shape = grab_shape };
+        }
+
+        fn find(surface: vxfw.Surface, widget: Widget, origin: Position, clip: Bounds) ?Grab {
+            const visible: Bounds = .{
+                .start = .{ .col = @max(clip.start.col, origin.col), .row = @max(clip.start.row, origin.row) },
+                .end = .{
+                    .col = @min(clip.end.col, origin.col + surface.size.width),
+                    .row = @min(clip.end.row, origin.row + surface.size.height),
+                },
+            };
+            if (visible.start.col >= visible.end.col or visible.start.row >= visible.end.row) return null;
+            if (surface.widget.eql(widget)) {
+                const grab_shape = surface.mouse_grab orelse return null;
+                return .{ .widget = surface.widget, .origin = origin, .shape = grab_shape };
+            }
+            for (surface.children) |child| {
+                const local: Position = .{ .col = origin.col + child.origin.col, .row = origin.row + child.origin.row };
+                if (find(child.surface, widget, local, visible)) |grab| return grab;
+            }
+            return null;
+        }
+    };
 };
 
 /// Maintains a tree of focusable nodes. Delivers events to the currently focused node, walking up
@@ -1199,6 +1216,135 @@ test "init releases the terminal when Vaxis fails to initialize" {
     // The test terminal allocates from the testing allocator, which reports
     // it as a leak if init fails without releasing it.
     try std.testing.expectError(error.OutOfMemory, App.init(std.testing.io, failing.allocator(), &env, &.{}));
+}
+
+test "a surface drag handle owns delivery and cursor until release or cancellation" {
+    const testing = std.testing;
+    const Node = struct {
+        block_press: bool = false,
+        grabbed: std.ArrayList(vaxis.Mouse) = .empty,
+        ordinary: usize = 0,
+
+        fn widget(self: *@This()) Widget {
+            return .{ .userdata = self, .captureHandler = capture, .eventHandler = event, .drawFn = draw };
+        }
+
+        fn capture(raw: *anyopaque, ctx: *vxfw.EventContext, input: vxfw.Event) anyerror!void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            if (self.block_press and input == .mouse and input.mouse.type == .press) ctx.consumeEvent();
+        }
+
+        fn event(raw: *anyopaque, ctx: *vxfw.EventContext, input: vxfw.Event) anyerror!void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            if (input != .mouse) return;
+            if (ctx.mouse_grabbed) {
+                try testing.expectEqual(.at_target, ctx.phase);
+                try self.grabbed.append(testing.allocator, input.mouse);
+            } else {
+                self.ordinary += 1;
+            }
+        }
+
+        fn draw(_: *anyopaque, _: vxfw.DrawContext) Allocator.Error!vxfw.Surface {
+            unreachable;
+        }
+    };
+    var parent: Node = .{};
+    var handle: Node = .{};
+    defer handle.grabbed.deinit(testing.allocator);
+    var sibling: Node = .{};
+    var children = [_]vxfw.SubSurface{
+        .{ .origin = .{ .row = 1, .col = 3 }, .surface = .{
+            .size = .{ .width = 1, .height = 2 },
+            .widget = handle.widget(),
+            .buffer = &.{},
+            .children = &.{},
+            .mouse_grab = .@"ew-resize",
+        } },
+        .{ .origin = .{ .row = 0, .col = 4 }, .surface = .{
+            .size = .{ .width = 3, .height = 4 },
+            .widget = sibling.widget(),
+            .buffer = &.{},
+            .children = &.{},
+        } },
+    };
+    const frame: vxfw.Surface = .{ .size = .{ .width = 8, .height = 4 }, .widget = parent.widget(), .buffer = &.{}, .children = &children };
+    var handler = MouseHandler.init(parent.widget());
+    defer handler.deinit(testing.allocator);
+    var app: App = .{ .io = testing.io, .allocator = testing.allocator, .tty = undefined, .vx = undefined, .timers = .empty, .wants_focus = null };
+    var ctx: vxfw.EventContext = .{ .io = testing.io, .alloc = testing.allocator, .cmds = .empty };
+    defer ctx.cmds.deinit(testing.allocator);
+    handler.commitFrame(frame);
+
+    const press: vaxis.Mouse = .{ .col = 3, .row = 2, .type = .press, .button = .left, .mods = .{} };
+    parent.block_press = true;
+    try handler.handleMouse(&app, &ctx, press);
+    try testing.expectEqual(.@"ew-resize", handler.shape());
+    try testing.expectEqual(0, handle.grabbed.items.len);
+    parent.block_press = false;
+    resetEventState(&ctx);
+    var modified = press;
+    modified.mods.alt = true;
+    try handler.handleMouse(&app, &ctx, modified);
+    modified.mods = .{};
+    modified.button = .right;
+    try handler.handleMouse(&app, &ctx, modified);
+    try testing.expectEqual(0, handle.grabbed.items.len);
+
+    try handler.handleMouse(&app, &ctx, press);
+    try testing.expectEqual(0, handle.grabbed.items[0].col);
+    try testing.expectEqual(1, handle.grabbed.items[0].row);
+    children[0].origin.col = 2;
+    handler.commitFrame(frame);
+    const across: vaxis.Mouse = .{ .col = 6, .row = 0, .type = .drag, .button = .left, .mods = .{} };
+    try handler.handleMouse(&app, &ctx, across);
+    try testing.expectEqual(4, handle.grabbed.items[1].col);
+    try testing.expectEqual(-1, handle.grabbed.items[1].row);
+    try testing.expectEqual(0, sibling.ordinary);
+    try testing.expectEqual(.@"ew-resize", handler.shape());
+    const release: vaxis.Mouse = .{ .col = -2, .row = -3, .type = .release, .button = .none, .mods = .{} };
+    try handler.handleMouse(&app, &ctx, release);
+    try testing.expectEqual(-4, handle.grabbed.items[2].col);
+    try testing.expectEqual(-4, handle.grabbed.items[2].row);
+    try testing.expectEqual(null, handler.shape());
+    try testing.expect(!ctx.mouse_grabbed);
+    try handler.handleMouse(&app, &ctx, across);
+    try testing.expectEqual(1, sibling.ordinary);
+
+    children[0].origin.col = 3;
+    handler.commitFrame(frame);
+    try handler.handleMouse(&app, &ctx, press);
+    try handler.mouseExit(&app, &ctx);
+    handler.commitFrame(frame);
+    try testing.expectEqual(null, handler.shape());
+    try handler.handleMouse(&app, &ctx, across);
+    try testing.expectEqual(4, handle.grabbed.items.len);
+
+    try handler.handleMouse(&app, &ctx, press);
+    var removed = frame;
+    removed.children = children[1..];
+    handler.commitFrame(removed);
+    try testing.expectEqual(null, handler.shape());
+    try handler.handleMouse(&app, &ctx, release);
+    try testing.expectEqual(5, handle.grabbed.items.len);
+
+    handler.commitFrame(frame);
+    try handler.handleMouse(&app, &ctx, press);
+    children[0].surface.mouse_grab = null;
+    handler.commitFrame(frame);
+    try testing.expectEqual(null, handler.shape());
+    try handler.handleMouse(&app, &ctx, across);
+    try testing.expectEqual(6, handle.grabbed.items.len);
+
+    children[0].surface.mouse_grab = .@"ew-resize";
+    children[1].origin.col = 3;
+    children[1].z_index = 1;
+    children[1].surface.widget.eventHandler = null;
+    children[1].surface.widget.captureHandler = null;
+    handler.commitFrame(frame);
+    try handler.handleMouse(&app, &ctx, press);
+    try testing.expectEqual(null, handler.shape());
+    try testing.expectEqual(6, handle.grabbed.items.len);
 }
 
 test "MouseHandler: negative coordinates leave the hovered widget" {
