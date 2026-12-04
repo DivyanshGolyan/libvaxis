@@ -90,10 +90,15 @@ pub const PosixTty = struct {
 
     /// release resources associated with the Tty return it to its original state
     pub fn deinit(self: PosixTty) void {
+        self.deinitAfterHangup(false);
+    }
+
+    pub fn deinitAfterHangup(self: PosixTty, hung_up: bool) void {
         resetSignalHandler();
         stopSignalThread();
         tcsetattr(self.fd.handle, .FLUSH, self.termios) catch |err| {
-            std.log.err("couldn't restore terminal: {}", .{err});
+            if (!hung_up or err != error.ProcessOrphaned)
+                std.log.err("couldn't restore terminal: {}", .{err});
         };
         if (builtin.os.tag != .macos) // closing /dev/tty may block indefinitely on macos
             self.fd.close(self.io);
@@ -145,6 +150,16 @@ pub const PosixTty = struct {
 
     pub fn read(self: *const PosixTty, buf: []u8) !usize {
         return try self.fd.readStreaming(self.io, &.{buf});
+    }
+
+    pub fn hungUp(self: *const PosixTty) bool {
+        var fds = [1]posix.pollfd{.{ .fd = self.fd.handle, .events = posix.POLL.IN, .revents = 0 }};
+        _ = posix.poll(&fds, 0) catch return false;
+        if (fds[0].revents & posix.POLL.HUP != 0) return true;
+        // Darwin reports NVAL for a still-open /dev/tty after its master closes.
+        if (builtin.os.tag == .macos and fds[0].revents & posix.POLL.NVAL != 0)
+            return posix.errno(posix.system.fcntl(self.fd.handle, posix.F.GETFD)) == .SUCCESS;
+        return false;
     }
 
     /// Install a signal handler for winsize. A maximum of 8 handlers may be

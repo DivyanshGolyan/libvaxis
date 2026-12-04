@@ -183,7 +183,10 @@ pub fn Loop(comptime T: type) type {
                     if (@hasField(Event, "osc_5522")) parser.osc_5522 = &osc_5522;
 
                     // get our initial winsize
-                    const winsize = try self.tty.getWinsize();
+                    const winsize = self.tty.getWinsize() catch |err| {
+                        if (self.tty.hungUp()) return error.EndOfStream;
+                        return err;
+                    };
                     if (@hasField(Event, "winsize")) {
                         try self.postEvent(.{ .winsize = winsize });
                     }
@@ -196,6 +199,7 @@ pub fn Loop(comptime T: type) type {
                     read_loop: while (true) {
                         try self.io.checkCancel();
                         const bytes_read = self.tty.read(buf[read_start..]) catch |err| {
+                            if (err == error.InputOutput and self.tty.hungUp()) return error.EndOfStream;
                             try retry.wait(self.io, err);
                             continue;
                         };

@@ -18,6 +18,7 @@ vx: vaxis.Vaxis,
 timers: std.ArrayList(vxfw.Tick),
 wants_focus: ?vxfw.Widget,
 clipboard_mode: bool = false,
+terminal_disconnected: bool = false,
 
 /// Runtime options
 pub const Options = struct {
@@ -48,18 +49,52 @@ pub fn init(io: std.Io, allocator: Allocator, env_map: *std.process.Environ.Map,
 
 pub fn deinit(self: *App) void {
     self.timers.deinit(self.allocator);
-    self.vx.deinit(self.allocator, self.tty.writer());
-    self.tty.deinit();
+    if (self.terminal_disconnected) {
+        var discard_buffer: [128]u8 = undefined;
+        var discard: std.Io.Writer.Discarding = .init(&discard_buffer);
+        self.vx.deinit(self.allocator, &discard.writer);
+    } else {
+        self.vx.deinit(self.allocator, self.tty.writer());
+    }
+    if (!@import("builtin").is_test and @import("builtin").os.tag != .windows) {
+        self.tty.deinitAfterHangup(self.terminal_disconnected);
+    } else {
+        self.tty.deinit();
+    }
 }
 
 pub fn run(self: *App, widget: vxfw.Widget, opts: Options) anyerror!void {
+    self.terminal_disconnected = false;
+    self.runLoop(widget, opts) catch |err| {
+        if (err == error.TerminalDisconnected and self.terminal_disconnected) return;
+        return err;
+    };
+}
+
+fn terminalWriteError(self: *App, err: anyerror) anyerror {
+    if (!@import("builtin").is_test and @import("builtin").os.tag != .windows and
+        err == error.WriteFailed and self.tty.tty_writer.err != null and
+        self.tty.tty_writer.err.? == error.InputOutput and self.tty.hungUp())
+    {
+        self.terminal_disconnected = true;
+        return error.TerminalDisconnected;
+    }
+    return err;
+}
+
+fn runLoop(self: *App, widget: vxfw.Widget, opts: Options) anyerror!void {
     const tty = &self.tty;
     const vx = &self.vx;
 
     var loop: EventLoop = .init(self.io, tty, vx);
     try loop.start();
+    // A failed cleanup write must not turn a callback error into a disconnect.
+    // On success, retain a disconnect discovered during cleanup for deinit.
+    var disconnected_before_cleanup = false;
+    errdefer self.terminal_disconnected = disconnected_before_cleanup;
     defer {
-        self.setClipboardMode(false) catch {};
+        disconnected_before_cleanup = self.terminal_disconnected;
+        if (!self.terminal_disconnected) self.setClipboardMode(false) catch {};
         loop.stop();
         while (loop.tryEvent() catch null) |event| switch (event) {
             .osc_5522, .paste => |payload| self.allocator.free(payload),
@@ -68,16 +103,16 @@ pub fn run(self: *App, widget: vxfw.Widget, opts: Options) anyerror!void {
     }
 
     // Send the init event
-    try loop.postEvent(.init);
+    loop.postEvent(.init) catch |err| return self.inputQueueError(err);
     // Also always initialize the app with a focus event
-    try loop.postEvent(.focus_in);
+    loop.postEvent(.focus_in) catch |err| return self.inputQueueError(err);
 
-    try vx.enterAltScreen(tty.writer());
-    try vx.queryTerminal(tty.writer(), .fromSeconds(1));
+    vx.enterAltScreen(tty.writer()) catch |err| return self.terminalWriteError(err);
+    vx.queryTerminal(tty.writer(), .fromSeconds(1)) catch |err| return self.terminalWriteError(err);
     if (vx.state.kitty_keyboard and vx.opts.kitty_keyboard_flags.disambiguate and vx.opts.kitty_keyboard_flags.report_all_as_ctl_seqs) loop.setDisambiguatedInput();
     if (@import("builtin").os.tag != .windows) try self.clipboardOutput("\x1b[?5522$p");
-    try vx.setBracketedPaste(tty.writer(), true);
-    try vx.subscribeToColorSchemeUpdates(tty.writer());
+    vx.setBracketedPaste(tty.writer(), true) catch |err| return self.terminalWriteError(err);
+    vx.subscribeToColorSchemeUpdates(tty.writer()) catch |err| return self.terminalWriteError(err);
 
     // This part deserves a comment. loop.installResizeHandler installs
     // a signal handler for the tty. We wait to installResizeHandler the
@@ -89,7 +124,7 @@ pub fn run(self: *App, widget: vxfw.Widget, opts: Options) anyerror!void {
 
     // NOTE: We don't use pixel mouse anywhere
     vx.caps.sgr_pixels = false;
-    try vx.setMouseMode(tty.writer(), true);
+    vx.setMouseMode(tty.writer(), true) catch |err| return self.terminalWriteError(err);
 
     vxfw.DrawContext.init(vx.screen.width_method);
 
@@ -179,6 +214,14 @@ pub fn run(self: *App, widget: vxfw.Widget, opts: Options) anyerror!void {
     }
 }
 
+fn inputQueueError(self: *App, err: anyerror) anyerror {
+    if (err == error.EndOfStream) {
+        self.terminal_disconnected = true;
+        return error.TerminalDisconnected;
+    }
+    return err;
+}
+
 fn updateFocus(self: *App, ctx: *vxfw.EventContext, handler: *FocusHandler) anyerror!void {
     while (self.wants_focus) |widget| {
         self.wants_focus = null;
@@ -199,6 +242,7 @@ fn dispatchEvents(
     for (0..loop.queue.buf.len) |_| {
         const event = (loop.tryEvent() catch |err| switch (err) {
             error.EndOfStream => {
+                self.terminal_disconnected = true;
                 ctx.quit = true;
                 return;
             },
@@ -227,7 +271,7 @@ fn dispatchEvents(
                 try self.handleCommand(&ctx.cmds);
             },
             .winsize => |ws| {
-                try self.vx.resize(self.allocator, self.tty.writer(), ws);
+                self.vx.resize(self.allocator, self.tty.writer(), ws) catch |err| return self.terminalWriteError(err);
                 ctx.redraw = true;
             },
             else => {
@@ -286,7 +330,7 @@ fn render(
     });
     try surface.render(root_win, focused_widget);
 
-    try vx.render(tty.writer());
+    vx.render(tty.writer()) catch |err| return self.terminalWriteError(err);
 }
 
 fn addTick(self: *App, tick: vxfw.Tick) Allocator.Error!void {
@@ -294,7 +338,7 @@ fn addTick(self: *App, tick: vxfw.Tick) Allocator.Error!void {
     std.sort.insertion(vxfw.Tick, self.timers.items, {}, vxfw.Tick.lessThan);
 }
 
-fn setClipboardMode(self: *App, enabled: bool) std.Io.Writer.Error!void {
+fn setClipboardMode(self: *App, enabled: bool) anyerror!void {
     if (self.clipboard_mode == enabled) return;
     // Reset on exit even if enabling failed after a partial TTY write.
     if (enabled) self.clipboard_mode = true;
@@ -302,13 +346,13 @@ fn setClipboardMode(self: *App, enabled: bool) std.Io.Writer.Error!void {
     self.clipboard_mode = enabled;
 }
 
-fn clipboardOutput(self: *App, bytes: []const u8) std.Io.Writer.Error!void {
+fn clipboardOutput(self: *App, bytes: []const u8) anyerror!void {
     const writer = self.tty.writer();
-    try writer.writeAll(bytes);
-    try writer.flush();
+    writer.writeAll(bytes) catch |err| return self.terminalWriteError(err);
+    writer.flush() catch |err| return self.terminalWriteError(err);
 }
 
-fn handleCommand(self: *App, cmds: *vxfw.CommandList) (Allocator.Error || std.Io.Writer.Error)!void {
+fn handleCommand(self: *App, cmds: *vxfw.CommandList) anyerror!void {
     defer {
         for (cmds.items) |cmd| switch (cmd) {
             .copy_to_clipboard, .set_title => |content| self.allocator.free(content),
@@ -327,6 +371,8 @@ fn handleCommand(self: *App, cmds: *vxfw.CommandList) (Allocator.Error || std.Io
             .request_focus => |widget| self.wants_focus = widget,
             .copy_to_clipboard => |content| {
                 self.vx.copyToSystemClipboard(self.tty.writer(), content, self.allocator) catch |err| {
+                    const classified = self.terminalWriteError(err);
+                    if (classified == error.TerminalDisconnected and self.terminal_disconnected) return classified;
                     switch (err) {
                         error.OutOfMemory => return Allocator.Error.OutOfMemory,
                         else => std.log.err("copy error: {}", .{err}),
@@ -337,17 +383,23 @@ fn handleCommand(self: *App, cmds: *vxfw.CommandList) (Allocator.Error || std.Io
             .clipboard_output => |output| try self.clipboardOutput(output.bytes()),
             .set_title => |title| {
                 self.vx.setTitle(self.tty.writer(), title) catch |err| {
+                    const classified = self.terminalWriteError(err);
+                    if (classified == error.TerminalDisconnected and self.terminal_disconnected) return classified;
                     std.log.err("set_title error: {}", .{err});
                 };
             },
             .queue_refresh => self.vx.queueRefresh(),
             .notify => |notification| {
                 self.vx.notify(self.tty.writer(), notification.title, notification.body) catch |err| {
+                    const classified = self.terminalWriteError(err);
+                    if (classified == error.TerminalDisconnected and self.terminal_disconnected) return classified;
                     std.log.err("notify error: {}", .{err});
                 };
             },
             .query_color => |kind| {
                 self.vx.queryColor(self.tty.writer(), kind) catch |err| {
+                    const classified = self.terminalWriteError(err);
+                    if (classified == error.TerminalDisconnected and self.terminal_disconnected) return classified;
                     std.log.err("queryColor error: {}", .{err});
                 };
             },
