@@ -43,6 +43,10 @@ const Model = struct {
         }
     }
 
+    fn wake(_: *anyopaque, _: *vxfw.EventContext) !void {
+        std.debug.print("fixture:wake\n", .{});
+    }
+
     fn draw(ptr: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Surface {
         const self: *Model = @ptrCast(@alignCast(ptr));
         return .{ .size = ctx.max.size(), .widget = self.widget(), .buffer = &.{}, .children = &.{} };
@@ -58,7 +62,13 @@ pub fn main(init: std.process.Init) !void {
     var input = std.Io.File.stdin().readerStreaming(init.io, &pipe_buffer);
     var model: Model = .{ .input = &input.interface, .output = app.tty.writer() };
 
-    const result = app.run(model.widget(), .{});
+    var signal: vxfw.App.Wake = .{};
+    var opts: vxfw.App.Options = .{};
+    if (init.environ_map.contains("VAXIS_TEST_WAKE")) {
+        opts.wake = .{ .signal = &signal, .userdata = &model, .callback = Model.wake };
+        signal.notify(init.io);
+    }
+    const result = app.run(model.widget(), opts);
     app.deinit();
     std.debug.print("fixture:deinit-complete\n", .{});
     if (result) |_| {

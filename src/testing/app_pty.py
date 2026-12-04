@@ -23,7 +23,8 @@ IN_HANDLER = b"fixture:in-handler\n"
 
 
 class Session:
-    def __init__(self):
+    def __init__(self, wake=False):
+        self.wake = wake
         self.master, self.slave = pty.openpty()
         self.selector = selectors.DefaultSelector()
         self.output = {"terminal": bytearray(), "stderr": bytearray()}
@@ -48,7 +49,7 @@ class Session:
         self.child = subprocess.Popen(
             [FIXTURE], stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
             stderr=subprocess.PIPE, preexec_fn=acquire_terminal,
-            env={**os.environ, "TERM": "xterm"},
+            env={**os.environ, "TERM": "xterm", **({"VAXIS_TEST_WAKE": "1"} if self.wake else {})},
         )
         self.selector.register(self.master, selectors.EVENT_READ, "terminal")
         self.selector.register(self.child.stderr, selectors.EVENT_READ, "stderr")
@@ -93,8 +94,10 @@ class Session:
 
 
 class AppPtyTests(unittest.TestCase):
+    wake = False
+
     def setUp(self):
-        self.session = Session()
+        self.session = Session(wake=self.wake)
         self.addCleanup(self.session.close)
         self.original_termios = termios.tcgetattr(self.session.slave)
         self.session.start()
@@ -104,6 +107,8 @@ class AppPtyTests(unittest.TestCase):
     def finish_startup(self):
         os.write(self.session.master, DA1)
         self.session.wait_for("stderr", READY)
+        if self.wake:
+            self.session.wait_for("stderr", b"fixture:wake\n")
 
         # Wait for the first render so idle hangup exercises input EOF,
         # after the initial resize and render have reached the terminal.
@@ -194,6 +199,10 @@ class AppPtyTests(unittest.TestCase):
         self.assertNotEqual(termios.tcgetattr(self.session.slave), self.original_termios)
         os.write(self.session.master, b"q")
         self.assert_result(b"ok", check_termios=True)
+
+
+class WakeAppPtyTests(AppPtyTests):
+    wake = True
 
 
 if __name__ == "__main__":
