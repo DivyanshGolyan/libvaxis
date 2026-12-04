@@ -152,6 +152,46 @@ test "vertical movement counts hard-line graphemes not cell columns or wraps" {
     try testing.expectEqual(@as(usize, 0), area.byteOffsetToCursor());
 }
 
+test "vertical movement clamps from a long hard line in both directions" {
+    const prefix = "a\n";
+    const suffix = "\nz";
+    const line_end = prefix.len + 70_000;
+    const text = try testing.allocator.alloc(u8, line_end + suffix.len);
+    defer testing.allocator.free(text);
+    @memcpy(text[0..prefix.len], prefix);
+    @memset(text[prefix.len..line_end], 'x');
+    @memcpy(text[line_end..], suffix);
+    const storage = try testing.allocator.alloc(u8, text.len);
+    defer testing.allocator.free(storage);
+    var area = T.init(storage);
+    try testing.expectEqual(null, area.setText(text, line_end).failure);
+
+    try testing.expect(area.apply(.up).handled);
+    try expectText(&area, text, "a".len);
+    try testing.expectEqual(null, area.setCursor(line_end).failure);
+    try testing.expect(area.apply(.down).handled);
+    try expectText(&area, text, text.len);
+}
+
+test "vertical movement preserves grapheme columns across clipped CRLF lines" {
+    const first = "e\u{301}\r\n";
+    const second = "x\u{301}y\r\n";
+    const text = first ++ second ++ "\u{301}ab";
+    var storage = text.*;
+    // Checked text input rejects CR. Seed the backing buffer to exercise the
+    // hard-line LF clamp and the grapheme boundary after a raw CRLF.
+    var area: T = .{ .buffer = &storage, .length = storage.len };
+    const before_second_crlf = (first ++ "x\u{301}y").len;
+    try testing.expectEqual(null, area.setCursor(before_second_crlf).failure);
+
+    try testing.expect(area.apply(.up).handled);
+    try expectText(&area, text, first.len - 1);
+    try testing.expect(area.apply(.down).handled);
+    try expectText(&area, text, before_second_crlf);
+    try testing.expect(area.apply(.down).handled);
+    try expectText(&area, text, (first ++ second ++ "\u{301}a").len);
+}
+
 test "checked restores and ranges reject interior grapheme offsets atomically" {
     var storage: [80]u8 = undefined;
     var area = T.init(&storage);

@@ -483,19 +483,26 @@ fn lineEnd(self: *const TextArea) usize {
 }
 
 fn vertical(self: *TextArea, down: bool) bool {
+    const bytes = self.text();
     const start = self.lineStart();
-    const destination = if (down)
-        if (self.lineEnd() < self.length) self.lineEnd() + 1 else return false
-    else if (start > 0)
-        if (std.mem.lastIndexOfScalar(u8, self.buffer[0 .. start - 1], '\n')) |i| i + 1 else 0
+    const destination = if (down) blk: {
+        const end = self.lineEnd();
+        if (end == bytes.len) return false;
+        break :blk end + 1;
+    } else if (start > 0)
+        if (std.mem.lastIndexOfScalar(u8, bytes[0 .. start - 1], '\n')) |i| i + 1 else 0
     else
         return false;
-    const limit = std.mem.indexOfScalarPos(u8, self.text(), destination, '\n') orelse self.length;
-    var column: usize = 0;
-    var at = start;
-    while (at < self.cursor) : (column += 1) at = self.next(at);
-    at = destination;
-    while (column > 0 and at < limit) : (column -= 1) at = @min(self.next(at), limit);
+    const limit = std.mem.indexOfScalarPos(u8, bytes, destination, '\n') orelse bytes.len;
+    // LF guarantees a grapheme boundary after it. Slicing up to LF also
+    // preserves the byte clamp when LF is part of a raw CRLF grapheme.
+    var source_graphemes = unicode.graphemeIterator(bytes[start..self.cursor]);
+    var destination_graphemes = unicode.graphemeIterator(bytes[destination..limit]);
+    var at = destination;
+    while (source_graphemes.next() != null) {
+        const g = destination_graphemes.next() orelse break;
+        at = destination + g.start + g.len;
+    }
     self.cursor = at;
     return true;
 }
