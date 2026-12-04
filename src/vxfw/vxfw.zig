@@ -249,6 +249,11 @@ pub const DrawContext = struct {
         return vaxis.unicode.graphemeIterator(str);
     }
 
+    /// Iterate one line using the terminal's negotiated cell-width method.
+    pub fn fittingIterator(_: DrawContext, str: []const u8, limit: usize) vaxis.gwidth.FittingIterator {
+        return .init(str, limit, DrawContext.width_method);
+    }
+
     pub fn withConstraints(self: DrawContext, min: Size, max: MaxSize) DrawContext {
         return .{
             .arena = self.arena,
@@ -645,4 +650,19 @@ test "DrawContext preserves the separate cell allocator with constraints" {
     _ = try text.widget().draw(child);
     try std.testing.expect(cells.queryCapacity() > 0);
     try std.testing.expectEqual(@as(usize, 0), arena.queryCapacity());
+}
+
+test "DrawContext fitting uses the negotiated width method" {
+    const ctx: DrawContext = .{ .arena = undefined, .cell_arena = undefined, .min = .{}, .max = .{}, .cell_size = .{} };
+    defer DrawContext.init(.unicode);
+    for ([_]struct { method: vaxis.gwidth.Method, width: usize }{
+        .{ .method = .unicode, .width = 2 },
+        .{ .method = .wcwidth, .width = 4 },
+        .{ .method = .no_zwj, .width = 4 },
+    }) |case| {
+        DrawContext.init(case.method);
+        var iter = ctx.fittingIterator("👩‍🚀x", case.width);
+        try std.testing.expectEqual(case.width, iter.next().?.width);
+        try std.testing.expectEqual(@as(?vaxis.gwidth.FittingIterator.Item, null), iter.next());
+    }
 }
