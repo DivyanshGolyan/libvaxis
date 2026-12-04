@@ -15,6 +15,8 @@ pub fn Queue(
         closed: ?anyerror = null,
 
         io: std.Io,
+        /// Optional single-consumer activity event. Set before starting producers.
+        activity: ?*std.Io.Event = null,
         mutex: std.Io.Mutex = .init,
         // blocks when the buffer is full
         not_full: std.Io.Condition = .init,
@@ -34,6 +36,7 @@ pub fn Queue(
             defer self.mutex.unlock(self.io);
             if (self.closed != null) return;
             self.closed = reason;
+            if (self.activity) |activity| activity.set(self.io);
             self.not_full.broadcast(self.io);
             self.not_empty.broadcast(self.io);
         }
@@ -141,6 +144,13 @@ pub fn Queue(
             return self.isEmptyLH();
         }
 
+        /// A read can make progress, including returning the close reason.
+        pub fn readable(self: *Self) !bool {
+            try self.mutex.lock(self.io);
+            defer self.mutex.unlock(self.io);
+            return self.closed != null or !self.isEmptyLH();
+        }
+
         /// Returns `true` if the queue is full and `false` otherwise.
         pub fn isFull(self: *Self) !bool {
             try self.mutex.lock(self.io);
@@ -171,6 +181,7 @@ pub fn Queue(
             self.buf[self.mask(self.write_index)] = item;
             self.write_index = self.mask2(self.write_index + 1);
             if (was_empty) {
+                if (self.activity) |activity| activity.set(self.io);
                 self.not_empty.signal(self.io);
             }
         }
@@ -463,4 +474,21 @@ test "close wakes all blocked writers and readers" {
 
 test {
     std.testing.refAllDecls(@This());
+}
+
+test "activity signals a reader on input and close and leaves buffered items readable" {
+    const io = testing.io;
+    var activity: std.Io.Event = .unset;
+    var queue = Queue(u8, 1).init(io);
+    queue.activity = &activity;
+    try testing.expect(!try queue.readable());
+    try queue.push(9);
+    try testing.expect(activity.isSet());
+    activity.reset();
+    try testing.expect(try queue.readable());
+    queue.close(error.EndOfStream);
+    try testing.expect(activity.isSet());
+    try testing.expectEqual(9, try queue.pop());
+    try testing.expect(try queue.readable());
+    try testing.expectError(error.EndOfStream, queue.tryPop());
 }
