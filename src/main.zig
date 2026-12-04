@@ -86,6 +86,7 @@ pub const logo =
 ;
 
 test "refAllDecls" {
+    _ = @import("vxfw/clipboard/Read.zig");
     std.testing.refAllDecls(@This());
     // Panic is only analysed when an application installs it, so reference its
     // members here to catch a mismatch with the std.debug panic interface.
