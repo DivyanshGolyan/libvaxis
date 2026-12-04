@@ -18,6 +18,8 @@ length: usize = 0,
 cursor: usize = 0,
 partial: [4]u8 = undefined,
 partial_length: u3 = 0,
+/// Raw insertion offset while a UTF-8 scalar is incomplete.
+partial_at: usize = undefined,
 partial_need: u3 = 0,
 paste_state: ?PasteState = null,
 anchor: usize = 0,
@@ -366,14 +368,14 @@ pub fn apply(self: *TextArea, action: Action) Result {
 }
 
 fn feed(self: *TextArea, bytes: []const u8, result: *Result) void {
-    const start = self.cursor;
+    const old_length = self.length;
     for (bytes) |byte| {
         self.insertByte(byte, result);
         if (result.failure != null) break;
     }
     // Keep the raw insertion offset through this feed. A repair can move
     // the caret across existing suffix bytes that join the inserted text.
-    if (self.cursor != start and self.cursor < self.length) self.repair();
+    if (self.length != old_length and self.cursor < self.length) self.repair();
 }
 
 fn fail(self: *TextArea, failure: Failure, result: *Result) void {
@@ -395,11 +397,13 @@ fn fail(self: *TextArea, failure: Failure, result: *Result) void {
 }
 
 fn insertByte(self: *TextArea, byte: u8, result: *Result) void {
-    const insertion = if (self.paste_state) |state| state.cursor + self.length - state.length else self.cursor;
-    if (self.partial_length == 0) self.partial_need = std.unicode.utf8ByteSequenceLength(byte) catch {
-        self.fail(.invalid_utf8, result);
-        return;
-    };
+    if (self.partial_length == 0) {
+        self.partial_need = std.unicode.utf8ByteSequenceLength(byte) catch {
+            self.fail(.invalid_utf8, result);
+            return;
+        };
+        self.partial_at = if (self.paste_state) |state| state.cursor + self.length - state.length else self.cursor;
+    }
     if (self.length + self.partial_length + 1 > self.buffer.len) {
         self.fail(.capacity, result);
         return;
@@ -416,6 +420,7 @@ fn insertByte(self: *TextArea, byte: u8, result: *Result) void {
         self.fail(.invalid_scalar, result);
         return;
     }
+    const insertion = self.partial_at;
     if (!renderable(self.buffer[0..insertion], scalar, cp)) {
         self.fail(.unrenderable, result);
         return;

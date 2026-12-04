@@ -136,6 +136,79 @@ test "a continued scalar shares its feed offset and a failed feed settles the ca
     try expectText(&area, "🧑‍🌾", "🧑‍🌾".len);
 }
 
+test "a pending scalar resumes before a joined suffix after caret repair" {
+    var storage: [32]u8 = undefined;
+    var area = T.init(&storage);
+    try testing.expectEqual(null, area.setText("🧑🌾", "🧑".len).failure);
+
+    const staged = insert(&area, "\u{200d}\xc3");
+    try testing.expectEqual(null, staged.failure);
+    try testing.expectEqual(@as(usize, 1), staged.edit_count);
+    try expectText(&area, "🧑‍🌾", "🧑‍🌾".len);
+    try testing.expect(!insert(&area, "").cursor_changed);
+    try expectText(&area, "🧑‍🌾", "🧑‍🌾".len);
+
+    const completed = insert(&area, "\xa9");
+    try testing.expectEqual(null, completed.failure);
+    try testing.expectEqual(@as(usize, 1), completed.edit_count);
+    try expectText(&area, "🧑‍é🌾", "🧑‍é".len);
+
+    try testing.expectEqual(null, area.setText("🧑🌾", "🧑".len).failure);
+    try testing.expectEqual(null, insert(&area, "\u{200d}\xc3").failure);
+    const with_more = insert(&area, "\xa9x");
+    try testing.expectEqual(null, with_more.failure);
+    try testing.expectEqual(@as(usize, 2), with_more.edit_count);
+    try expectText(&area, "🧑‍éx🌾", "🧑‍éx".len);
+}
+
+test "completing a pending scalar repairs the caret for the next action" {
+    var storage: [32]u8 = undefined;
+    var area = T.init(&storage);
+    const pending = "ᄃ";
+    try testing.expectEqual(null, area.setText("aᄂ", "a".len).failure);
+    try testing.expectEqual(null, insert(&area, "ᄀ" ++ pending[0..2]).failure);
+    try expectText(&area, "aᄀᄂ", "aᄀᄂ".len);
+
+    // The completed scalar ends at the old caret offset, inside the new cluster.
+    try testing.expectEqual(null, insert(&area, pending[2..]).failure);
+    try expectText(&area, "aᄀᄃᄂ", "aᄀᄃᄂ".len);
+    try testing.expectEqual(null, insert(&area, "x").failure);
+    try expectText(&area, "aᄀᄃᄂx", "aᄀᄃᄂx".len);
+}
+
+test "an invalid pending scalar keeps the repaired caret" {
+    var storage: [32]u8 = undefined;
+    var area = T.init(&storage);
+    try testing.expectEqual(null, area.setText("🧑🌾", "🧑".len).failure);
+    try testing.expectEqual(null, insert(&area, "\u{200d}\xc3").failure);
+
+    const failed = insert(&area, "\xff");
+    try testing.expectEqual(T.Failure.invalid_utf8, failed.failure.?);
+    try testing.expectEqual(@as(usize, 0), failed.edit_count);
+    try testing.expect(!failed.cursor_changed);
+    try expectText(&area, "🧑‍🌾", "🧑‍🌾".len);
+
+    try testing.expectEqual(null, insert(&area, "x").failure);
+    try expectText(&area, "🧑‍🌾x", "🧑‍🌾x".len);
+}
+
+test "movement and paste start discard a pending scalar" {
+    var storage: [32]u8 = undefined;
+    var area = T.init(&storage);
+    try testing.expectEqual(null, area.setText("🧑🌾", "🧑".len).failure);
+    try testing.expectEqual(null, insert(&area, "\u{200d}\xc3").failure);
+    try testing.expect(area.apply(.left).cursor_changed);
+    try testing.expectEqual(T.Failure.invalid_utf8, insert(&area, "\xa9").failure.?);
+    try expectText(&area, "🧑‍🌾", 0);
+
+    try testing.expectEqual(null, area.setText("🧑🌾", "🧑".len).failure);
+    try testing.expectEqual(null, insert(&area, "\u{200d}\xc3").failure);
+    try testing.expectEqual(null, area.apply(.beginPaste).failure);
+    try testing.expectEqual(null, area.apply(.{ .feedPaste = "x" }).failure);
+    try testing.expectEqual(null, area.apply(.{ .endPaste = .marker }).failure);
+    try expectText(&area, "🧑‍🌾x", "🧑‍🌾x".len);
+}
+
 test "separator deletion repairs the caret after adjacent graphemes join" {
     var storage: [80]u8 = undefined;
     var area = T.init(&storage);
