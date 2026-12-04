@@ -93,6 +93,49 @@ test "inserted joiner repairs the caret before an emoji suffix" {
     try expectText(&area, "", 0);
 }
 
+test "a multi-scalar insert stays contiguous before an emoji suffix" {
+    var storage: [32]u8 = undefined;
+    var area = T.init(&storage);
+    try testing.expectEqual(null, area.setText("🧑🌾", "🧑".len).failure);
+
+    const result = insert(&area, "\u{200d}x");
+    try testing.expectEqual(null, result.failure);
+    try testing.expectEqual(@as(usize, 2), result.edit_count);
+    try expectText(&area, "🧑‍x🌾", "🧑‍x".len);
+}
+
+test "a multi-scalar replacement stays contiguous before an emoji suffix" {
+    var storage: [32]u8 = undefined;
+    var area = T.init(&storage);
+    try testing.expectEqual(null, area.setText("🧑-🌾", 0).failure);
+
+    const result = area.replace(.{ .start = "🧑".len, .end = "🧑-".len }, "\u{200d}x");
+    try testing.expectEqual(null, result.failure);
+    try testing.expectEqual(@as(usize, 3), result.edit_count);
+    try expectText(&area, "🧑‍x🌾", "🧑‍x".len);
+}
+
+test "a continued scalar shares its feed offset and a failed feed settles the caret" {
+    var storage: [32]u8 = undefined;
+    var area = T.init(&storage);
+    const joiner = "\u{200d}";
+    try testing.expectEqual(null, area.setText("🧑🌾", "🧑".len).failure);
+    const partial = insert(&area, joiner[0..2]);
+    try testing.expectEqual(null, partial.failure);
+    try testing.expectEqual(@as(usize, 0), partial.edit_count);
+    try expectText(&area, "🧑🌾", "🧑".len);
+    const continued = insert(&area, joiner[2..] ++ "x");
+    try testing.expectEqual(null, continued.failure);
+    try testing.expectEqual(@as(usize, 2), continued.edit_count);
+    try expectText(&area, "🧑‍x🌾", "🧑‍x".len);
+
+    try testing.expectEqual(null, area.setText("🧑🌾", "🧑".len).failure);
+    const failed = insert(&area, joiner ++ "\xff");
+    try testing.expectEqual(T.Failure.invalid_utf8, failed.failure.?);
+    try testing.expectEqual(@as(usize, 1), failed.edit_count);
+    try expectText(&area, "🧑‍🌾", "🧑‍🌾".len);
+}
+
 test "separator deletion repairs the caret after adjacent graphemes join" {
     var storage: [80]u8 = undefined;
     var area = T.init(&storage);

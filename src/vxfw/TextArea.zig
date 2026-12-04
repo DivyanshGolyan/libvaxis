@@ -366,10 +366,14 @@ pub fn apply(self: *TextArea, action: Action) Result {
 }
 
 fn feed(self: *TextArea, bytes: []const u8, result: *Result) void {
+    const start = self.cursor;
     for (bytes) |byte| {
         self.insertByte(byte, result);
         if (result.failure != null) break;
     }
+    // Keep the raw insertion offset through this feed. A repair can move
+    // the caret across existing suffix bytes that join the inserted text.
+    if (self.cursor != start and self.cursor < self.length) self.repair();
 }
 
 fn fail(self: *TextArea, failure: Failure, result: *Result) void {
@@ -427,7 +431,8 @@ fn insertByte(self: *TextArea, byte: u8, result: *Result) void {
     // Elsewhere the scalar can join what follows, so segment from a boundary
     // before it; a boundary before the insertion point stays one.
     if (self.settled >= insertion) self.settled = 0;
-    if (!at_end) self.repair();
+    // Paste computes its insertion offset independently of the repaired caret.
+    if (!at_end and self.paste_state != null) self.repair();
 }
 
 fn previous(self: *const TextArea, position: usize) usize {
