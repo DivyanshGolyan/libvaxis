@@ -12,6 +12,7 @@ pub const App = @import("App.zig");
 
 // Widgets
 pub const Border = @import("Border.zig");
+pub const BoundedColumn = @import("BoundedColumn.zig");
 pub const Button = @import("Button.zig");
 pub const Center = @import("Center.zig");
 pub const FlexColumn = @import("FlexColumn.zig");
@@ -457,16 +458,17 @@ pub const Surface = struct {
         return self.buffer[i];
     }
 
-    /// Creates a new surface of the same width, with the buffer trimmed to a given height
+    /// Clips the bottom rows, keeping frame metadata and any cursor still in view.
     pub fn trimHeight(self: Surface, height: u16) Surface {
         assert(height <= self.size.height);
-        return .{
-            .size = .{ .width = self.size.width, .height = height },
-            .widget = self.widget,
-            .mouse_grab = self.mouse_grab,
-            .buffer = self.buffer[0 .. self.size.width * height],
-            .children = self.children,
-        };
+        var trimmed = self;
+        trimmed.size.height = height;
+        if (self.buffer.len != 0)
+            trimmed.buffer = self.buffer[0 .. @as(usize, self.size.width) * height];
+        if (self.cursor) |cursor| {
+            if (cursor.row >= height) trimmed.cursor = null;
+        }
+        return trimmed;
     }
 
     /// Walks the Surface tree to produce a list of all widgets that intersect Point. Point will
@@ -592,6 +594,37 @@ test "Surface: satisfiesConstraints" {
     try testing.expect(surf.satisfiesConstraints(.{ .width = 1, .height = 1 }, .{ .width = 20, .height = 20 }));
     try testing.expect(!surf.satisfiesConstraints(.{ .width = 10, .height = 10 }, .{ .width = 20, .height = 20 }));
     try testing.expect(!surf.satisfiesConstraints(.{ .width = 1, .height = 1 }, .{ .width = 10, .height = 10 }));
+}
+
+test "Surface.trimHeight preserves metadata and the visible cursor" {
+    const text: Text = .{ .text = "body" };
+    var cells: [6]vaxis.Cell = @splat(.{});
+    var children = [_]SubSurface{.{ .origin = .{ .row = 0, .col = 0 }, .surface = .empty(text.widget()) }};
+    const source: Surface = .{
+        .size = .{ .width = 2, .height = 3 },
+        .widget = text.widget(),
+        .cursor = .{ .row = 1, .col = 1 },
+        .mouse_grab = .@"ew-resize",
+        .buffer = &cells,
+        .children = &children,
+    };
+    const visible = source.trimHeight(2);
+    try testing.expectEqual(Size{ .width = 2, .height = 2 }, visible.size);
+    try testing.expect(visible.widget.eql(source.widget));
+    try testing.expectEqual(source.children.ptr, visible.children.ptr);
+    try testing.expectEqual(source.buffer.ptr, visible.buffer.ptr);
+    try testing.expectEqual(4, visible.buffer.len);
+    try testing.expectEqual(source.cursor, visible.cursor);
+    try testing.expectEqual(source.mouse_grab, visible.mouse_grab);
+    try testing.expectEqual(null, source.trimHeight(1).cursor);
+
+    var composite = source;
+    composite.buffer = &.{};
+    const invisible = composite.trimHeight(0);
+    try testing.expectEqual(0, invisible.buffer.len);
+    try testing.expectEqual(source.children.ptr, invisible.children.ptr);
+    try testing.expectEqual(source.mouse_grab, invisible.mouse_grab);
+    try testing.expectEqual(null, invisible.cursor);
 }
 
 test "All widgets have a doctest and refAllDecls test" {
