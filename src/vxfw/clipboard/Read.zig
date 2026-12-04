@@ -75,7 +75,7 @@ pub const Transaction = struct {
         limit: usize,
         content: std.ArrayList(u8) = .empty,
         started: bool = false,
-        ignoring_offer: bool = false,
+        untagged: enum { idle, opening, offer } = .idle,
         outcome: union(enum) { receiving, cancelled, failure: Failure } = .receiving,
 
         fn clearPayload(self: *Read, allocator: std.mem.Allocator) void {
@@ -114,14 +114,30 @@ pub const Transaction = struct {
             return .{ .deliver = .{ .generation = self.epoch, .outcome = .{ .failure = reason } } };
         }
 
-        fn ignoreOffer(self: *Read, frame: Frame) bool {
-            if (self.ignoring_offer) {
-                if (frame.status == .DONE) self.ignoring_offer = false;
+        fn start(self: *Read, allocator: std.mem.Allocator) void {
+            if (self.started) self.fail(allocator, .invalid);
+            self.started = true;
+        }
+
+        fn skipUntaggedOffer(self: *Read, allocator: std.mem.Allocator, frame: Frame) bool {
+            if (self.untagged == .offer) {
+                if (frame.status == .DONE) self.untagged = .idle;
                 return true;
             }
-            if (frame.valid and frame.status == .OK and frame.password != null) {
-                self.ignoring_offer = true;
+            if (frame.valid and frame.status == .OK) {
+                if (self.untagged == .opening) self.start(allocator);
+                // A passwordless opening also starts a legacy response. The next
+                // MIME tells us which stream owns it.
+                self.untagged = if (frame.password != null) .offer else .opening;
                 return true;
+            }
+            if (self.untagged == .opening) {
+                if (frame.status == .DATA and eql(frame.mime orelse "", "Lg==")) {
+                    self.untagged = .offer;
+                    return true;
+                }
+                self.untagged = .idle;
+                self.start(allocator);
             }
             return false;
         }
@@ -259,14 +275,11 @@ pub const Transaction = struct {
         if (frame.id) |id| {
             var expected: [20]u8 = undefined;
             if (!eql(id, std.fmt.bufPrint(&expected, "{d}", .{read.id}) catch unreachable)) return null;
-        } else if (read.ignoreOffer(frame) or self.require_reply_ids) return null;
+        } else if (self.require_reply_ids or read.skipUntaggedOffer(allocator, frame)) return null;
 
         if (!frame.valid or frame.password != null) read.fail(allocator, .invalid);
         switch (frame.status orelse return null) {
-            .OK => {
-                if (read.started) read.fail(allocator, .invalid);
-                read.started = true;
-            },
+            .OK => read.start(allocator),
             .DATA => {
                 if (read.outcome != .receiving) return null;
                 const failure = if (!read.started) .invalid else read.append(allocator, frame);
@@ -558,6 +571,26 @@ test "SUI-117 OSC 5522 clipboard reads settle only the live transaction" {
         const request = (try testOffer(&transaction, 7, "image/png")).?.read;
         try testing.expectEqualStrings("\x1b]5522;type=read:id=2;aW1hZ2UvcG5n\x1b\\", request.bytes());
     }
+    const OfferOrder = enum { before_read, after_open, after_data };
+    for ([_]bool{ false, true }) |tagged| for (std.enums.values(OfferOrder)) |order| {
+        var transaction: Transaction = .{ .choices = test_choices };
+        defer transaction.deinit(testing.allocator);
+        _ = (try testOffer(&transaction, 2, "text/plain")).?.read;
+        const ok = if (tagged) "type=read:status=OK:id=1" else "type=read:status=OK";
+        const data = if (tagged) "type=read:status=DATA:id=1:mime=dGV4dC9wbGFpbg==;" else "type=read:status=DATA:mime=dGV4dC9wbGFpbg==;";
+        const done = if (tagged) "type=read:status=DONE:id=1" else "type=read:status=DONE";
+        if (order != .before_read) try testInput(&transaction, 2, ok);
+        if (order == .after_data) try testChunk(&transaction, 2, data, "first ");
+        try testInput(&transaction, 2, "type=read:status=OK");
+        try testChunk(&transaction, 2, "type=read:status=DATA:mime=Lg==;", "image/png");
+        try testInput(&transaction, 2, "type=read:status=DONE");
+        if (order == .before_read) try testInput(&transaction, 2, ok);
+        try testChunk(&transaction, 2, data, "response");
+        const result = (transaction.receive(testing.allocator, done, 2) orelse return error.TestExpectedClipboardRead).deliver;
+        const text = result.outcome.text;
+        defer testing.allocator.free(text);
+        try testing.expectEqualStrings(if (order == .after_data) "first response" else "response", text);
+    };
     {
         const cases = [_]enum { focus, abort, missing_ok, bad_data, bad_mime, bad_utf8, bad_done, unexpected_offer }{
             .focus, .abort, .missing_ok, .bad_data, .bad_mime, .bad_utf8, .bad_done, .unexpected_offer,
