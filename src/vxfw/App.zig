@@ -1913,7 +1913,7 @@ test "SUI-128 OSC 5522 transport delivers copied frames only to the current App 
         }
     };
     const choices: []const vxfw.clipboard.Choice = &.{.{ .read = .{ .mime = .text, .max_bytes = 32 } }};
-    const Scenario = enum { current, destination_changed, window_blurred };
+    const Scenario = enum { current, current_during_paste_drain, destination_changed, window_blurred };
     for (std.enums.values(Scenario)) |scenario| {
         var observed: Observe = .{};
         const root: Widget = .{ .userdata = &observed, .eventHandler = Observe.root, .drawFn = Observe.draw };
@@ -1940,6 +1940,7 @@ test "SUI-128 OSC 5522 transport delivers copied frames only to the current App 
         };
         defer app.tty.deinit();
         defer app.clipboard.?.transaction.deinit(testing.allocator);
+        if (scenario == .current_during_paste_drain) app.paste_focus = .draining;
         var loop: EventLoop = .init(testing.io, &app.tty, &app.vx);
         defer app.discardEvents(&loop);
         var osc: vaxis.Parser.Osc5522 = .{};
@@ -1957,7 +1958,7 @@ test "SUI-128 OSC 5522 transport delivers copied frames only to the current App 
             try vaxis.loop.handleEventGeneric(&loop, &app.vx, &cache, InputEvent, event, testing.allocator);
         }
         switch (scenario) {
-            .current => {},
+            .current, .current_during_paste_drain => {},
             .destination_changed => try loop.postEvent(.{ .key_press = .{ .codepoint = 'x' } }),
             .window_blurred => {
                 try loop.postEvent(.focus_out);
@@ -1967,7 +1968,7 @@ test "SUI-128 OSC 5522 transport delivers copied frames only to the current App 
         const done = (try parser.parse("\x1b]5522;type=read:status=DONE:id=1\x07", null)).event.?;
         try vaxis.loop.handleEventGeneric(&loop, &app.vx, &cache, InputEvent, done, testing.allocator);
         try app.dispatchEvents(&loop, &ctx, &mouse, &focus);
-        try testing.expectEqual(@as(usize, @intFromBool(scenario == .current)), observed.deliveries);
+        try testing.expectEqual(@as(usize, @intFromBool(scenario == .current or scenario == .current_during_paste_drain)), observed.deliveries);
         try testing.expect(!app.clipboard.?.transaction.pending());
         try testing.expect(app.clipboard_mode);
         try app.setClipboardMode(false);
@@ -2259,6 +2260,7 @@ const PasteFocusProbe = struct {
     const Node = struct {
         request: ?Widget = null,
         consume_start: bool = false,
+        fail_end: bool = false,
         starts: usize = 0,
         ends: usize = 0,
         shortcuts: usize = 0,
@@ -2276,7 +2278,10 @@ const PasteFocusProbe = struct {
                     self.starts += 1;
                     if (self.consume_start) ctx.consumeEvent();
                 },
-                .paste_end => self.ends += 1,
+                .paste_end => {
+                    self.ends += 1;
+                    if (self.fail_end) return error.RootEndFailed;
+                },
                 .key_press => |key| if (key.mods.ctrl) {
                     self.shortcuts += 1;
                 },
@@ -2365,4 +2370,22 @@ test "paste focus custody: committed focus and window blur drain until the end m
             if (case == .new_focus) try testing.expectEqual(@as(u21, 'x'), second.last_key) else if (case != .missing_after_frame) try testing.expectEqual(@as(u21, 'x'), first.last_key);
         }
     }
+}
+
+test "paste focus custody: root end callback errors propagate while draining" {
+    const testing = std.testing;
+    var app: App = .{ .io = testing.io, .allocator = testing.allocator, .tty = undefined, .vx = undefined, .timers = .empty, .wants_focus = null, .paste_focus = .draining };
+    var root: PasteFocusProbe.Node = .{ .fail_end = true };
+    const widget = root.widget();
+    var focus = FocusHandler.init(testing.allocator, widget);
+    defer focus.deinit(testing.allocator);
+    try focus.path_to_focused.append(testing.allocator, widget);
+    var mouse = MouseHandler.init(widget);
+    defer mouse.deinit(testing.allocator);
+    var ctx: vxfw.EventContext = .{ .io = testing.io, .alloc = testing.allocator, .cmds = .empty };
+    defer ctx.cmds.deinit(testing.allocator);
+    var loop: EventLoop = .init(testing.io, &app.tty, &app.vx);
+    try loop.postEvent(.paste_end);
+    try testing.expectError(error.RootEndFailed, app.dispatchEvents(&loop, &ctx, &mouse, &focus));
+    try testing.expectEqual(@as(usize, 1), root.ends);
 }
