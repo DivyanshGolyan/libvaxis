@@ -26,7 +26,8 @@ const Model = struct {
         switch (ev) {
             // The editor consumes paste markers at the target.
             .paste_start => self.pasting = true,
-            .paste_end, .focus_out => self.pasting = false,
+            // Focus loss ends the editor transaction before the terminal marker can arrive.
+            .paste_end => self.pasting = false,
             .key_press => |key| {
                 if (self.pasting) return;
                 if (key.matchExact('c', .{ .ctrl = true })) {
@@ -86,14 +87,21 @@ test "application shortcuts quit or submit only outside bracketed paste" {
         };
         defer ctx.cmds.deinit(std.testing.allocator);
 
-        for ([_]vxfw.Event{ .paste_start, shortcut, .paste_end }) |ev| {
+        const paste_events = [_]struct { event: vxfw.Event, editor_consumes: bool }{
+            .{ .event = .paste_start, .editor_consumes = true },
+            .{ .event = shortcut, .editor_consumes = true },
+            .{ .event = .focus_out, .editor_consumes = true },
+            .{ .event = shortcut, .editor_consumes = false },
+            .{ .event = .paste_end, .editor_consumes = false },
+        };
+        for (paste_events) |entry| {
             ctx.phase = .capturing;
             ctx.consume_event = false;
-            try root.captureEvent(&ctx, ev);
+            try root.captureEvent(&ctx, entry.event);
             try std.testing.expect(!ctx.quit and !ctx.consume_event);
             ctx.phase = .at_target;
-            try editor.handleEvent(&ctx, ev);
-            try std.testing.expect(ctx.consume_event);
+            try editor.handleEvent(&ctx, entry.event);
+            try std.testing.expectEqual(entry.editor_consumes, ctx.consume_event);
         }
 
         ctx.phase = .capturing;
