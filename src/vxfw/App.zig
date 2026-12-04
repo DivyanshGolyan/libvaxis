@@ -574,8 +574,8 @@ const MouseHandler = struct {
                 if (target != .none) return target;
             }
             if (surface.widget.eventHandler != null) {
-                const shape = surface.mouse_grab orelse return .ordinary;
-                return .{ .handle = .{ .widget = surface.widget, .origin = origin, .shape = shape } };
+                const grab_shape = surface.mouse_grab orelse return .ordinary;
+                return .{ .handle = .{ .widget = surface.widget, .origin = origin, .shape = grab_shape } };
             }
             return if (surface.widget.captureHandler != null) .ordinary else .none;
         }
@@ -1264,10 +1264,11 @@ test "a surface drag handle owns delivery and cursor until release or cancellati
     defer handle.grabbed.deinit(testing.allocator);
     var sibling: Node = .{};
     const label: vxfw.Text = .{ .text = "│" };
-    var decoration = [_]vxfw.SubSurface{.{ .origin = .{}, .surface = .{
+    var decoration = [_]vxfw.SubSurface{.{ .origin = .{ .row = 0, .col = 0 }, .surface = .{
         .size = .{ .width = 1, .height = 2 },
         .widget = label.widget(),
         .buffer = &.{},
+        .children = &.{},
     } }};
     var children = [_]vxfw.SubSurface{
         .{ .origin = .{ .row = 1, .col = 3 }, .surface = .{
