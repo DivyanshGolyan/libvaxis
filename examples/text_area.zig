@@ -10,18 +10,25 @@ const Model = struct {
     pasting: bool = false,
 
     fn widget(self: *Model) vxfw.Widget {
-        return .{ .userdata = self, .eventHandler = event, .drawFn = draw };
+        return .{ .userdata = self, .captureHandler = capture, .eventHandler = event, .drawFn = draw };
     }
 
     fn event(raw: *anyopaque, ctx: *vxfw.EventContext, ev: vxfw.Event) !void {
         const self: *Model = @ptrCast(@alignCast(raw));
         switch (ev) {
             .init, .focus_in => try ctx.requestFocus(self.editor.widget()),
+            else => {},
+        }
+    }
+
+    fn capture(raw: *anyopaque, ctx: *vxfw.EventContext, ev: vxfw.Event) !void {
+        const self: *Model = @ptrCast(@alignCast(raw));
+        switch (ev) {
+            // The editor consumes paste markers at the target.
             .paste_start => self.pasting = true,
             .paste_end, .focus_out => self.pasting = false,
             .key_press => |key| {
-                // Capture application bindings, rather than altering defaults.
-                if (ctx.phase != .capturing or self.pasting) return;
+                if (self.pasting) return;
                 if (key.matchExact('c', .{ .ctrl = true })) {
                     ctx.quit = true;
                     ctx.consume_event = true;
@@ -64,20 +71,34 @@ test {
     std.testing.refAllDecls(@This());
 }
 
-test "application shortcuts do not interpret pasted controls" {
-    var model: Model = .{};
-    model.editor = vxfw.TextArea.init(&model.storage);
-    var ctx: vxfw.EventContext = .{
-        .io = std.testing.io,
-        .alloc = std.testing.allocator,
-        .cmds = .empty,
-        .phase = .capturing,
-    };
-    defer ctx.cmds.deinit(std.testing.allocator);
-    try Model.event(&model, &ctx, .paste_start);
-    try Model.event(&model, &ctx, .{ .key_press = .{ .codepoint = 'c', .mods = .{ .ctrl = true } } });
-    try std.testing.expect(!ctx.quit and !ctx.consume_event);
-    try Model.event(&model, &ctx, .paste_end);
-    try Model.event(&model, &ctx, .{ .key_press = .{ .codepoint = 'c', .mods = .{ .ctrl = true } } });
-    try std.testing.expect(ctx.quit and ctx.consume_event);
+test "application shortcuts quit or submit only outside bracketed paste" {
+    for ([_]u21{ 'c', 's' }) |codepoint| {
+        var model: Model = .{};
+        model.editor = vxfw.TextArea.init(&model.storage);
+        model.editor.onSubmit = Model.submitted;
+        const root = model.widget();
+        const editor = model.editor.widget();
+        const shortcut: vxfw.Event = .{ .key_press = .{ .codepoint = codepoint, .mods = .{ .ctrl = true } } };
+        var ctx: vxfw.EventContext = .{
+            .io = std.testing.io,
+            .alloc = std.testing.allocator,
+            .cmds = .empty,
+        };
+        defer ctx.cmds.deinit(std.testing.allocator);
+
+        for ([_]vxfw.Event{ .paste_start, shortcut, .paste_end }) |ev| {
+            ctx.phase = .capturing;
+            ctx.consume_event = false;
+            try root.captureEvent(&ctx, ev);
+            try std.testing.expect(!ctx.quit and !ctx.consume_event);
+            ctx.phase = .at_target;
+            try editor.handleEvent(&ctx, ev);
+            try std.testing.expect(ctx.consume_event);
+        }
+
+        ctx.phase = .capturing;
+        ctx.consume_event = false;
+        try root.captureEvent(&ctx, shortcut);
+        try std.testing.expect(ctx.quit and ctx.consume_event);
+    }
 }
