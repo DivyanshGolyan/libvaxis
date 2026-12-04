@@ -138,6 +138,8 @@ pub const EventContext = struct {
     consume_event: bool = false,
     /// Tells the event loop to redraw the UI
     redraw: bool = true,
+    /// This event belongs to a surface-owned left-button drag.
+    mouse_grabbed: bool = false,
     /// Quit the application
     quit: bool = false,
 
@@ -250,6 +252,11 @@ pub const DrawContext = struct {
         return vaxis.unicode.graphemeIterator(str);
     }
 
+    /// Iterate one line using the terminal's negotiated cell-width method.
+    pub fn fittingIterator(_: DrawContext, str: []const u8, limit: usize) vaxis.gwidth.FittingIterator {
+        return .init(str, limit, DrawContext.width_method);
+    }
+
     pub fn withConstraints(self: DrawContext, min: Size, max: MaxSize) DrawContext {
         return .{
             .arena = self.arena,
@@ -358,6 +365,7 @@ pub const RelativePoint = struct {
 pub const HitResult = struct {
     local: Point,
     widget: Widget,
+    mouse_grab: ?vaxis.Mouse.Shape = null,
 };
 
 pub const CursorState = struct {
@@ -376,6 +384,15 @@ pub const Surface = struct {
 
     /// Cursor state
     cursor: ?CursorState = null,
+
+    /// A dedicated drag handle with an event handler. Sets the mouse shape over
+    /// the handle and captures an unmodified left press after ancestor capture.
+    /// Non-interactive children remain part of the handle.
+    /// App sends the drag and release directly to this widget with signed local
+    /// coordinates. Keep widget identity unique across frames. Capture ends on
+    /// release, terminal focus loss, or when this handle leaves the visible tree.
+    /// Drag handles use mouse coordinates in place of mouse_enter and mouse_leave.
+    mouse_grab: ?vaxis.Mouse.Shape = null,
 
     /// Contents of this surface. Must be len == 0 or len == size.width * size.height.
     /// Invalid after the frame is rendered. App releases buffers allocated with
@@ -460,7 +477,7 @@ pub const Surface = struct {
         assert(point.col < self.size.width and point.row < self.size.height);
         // Add this widget to the hit list if it has an event or capture handler
         if (self.widget.eventHandler != null or self.widget.captureHandler != null)
-            try list.append(allocator, .{ .local = point, .widget = self.widget });
+            try list.append(allocator, .{ .local = point, .widget = self.widget, .mouse_grab = self.mouse_grab });
         for (self.children) |child| {
             if (!child.containsPoint(point)) continue;
             const child_point: Point = .{
@@ -587,6 +604,7 @@ test "Surface.trimHeight preserves metadata and the visible cursor" {
         .size = .{ .width = 2, .height = 3 },
         .widget = text.widget(),
         .cursor = .{ .row = 1, .col = 1 },
+        .mouse_grab = .@"ew-resize",
         .buffer = &cells,
         .children = &children,
     };
@@ -597,6 +615,7 @@ test "Surface.trimHeight preserves metadata and the visible cursor" {
     try testing.expectEqual(source.buffer.ptr, visible.buffer.ptr);
     try testing.expectEqual(4, visible.buffer.len);
     try testing.expectEqual(source.cursor, visible.cursor);
+    try testing.expectEqual(source.mouse_grab, visible.mouse_grab);
     try testing.expectEqual(null, source.trimHeight(1).cursor);
 
     var composite = source;
@@ -604,6 +623,7 @@ test "Surface.trimHeight preserves metadata and the visible cursor" {
     const invisible = composite.trimHeight(0);
     try testing.expectEqual(0, invisible.buffer.len);
     try testing.expectEqual(source.children.ptr, invisible.children.ptr);
+    try testing.expectEqual(source.mouse_grab, invisible.mouse_grab);
     try testing.expectEqual(null, invisible.cursor);
 }
 
@@ -676,4 +696,19 @@ test "DrawContext preserves the separate cell allocator with constraints" {
     _ = try text.widget().draw(child);
     try std.testing.expect(cells.queryCapacity() > 0);
     try std.testing.expectEqual(@as(usize, 0), arena.queryCapacity());
+}
+
+test "DrawContext fitting uses the negotiated width method" {
+    const ctx: DrawContext = .{ .arena = undefined, .cell_arena = undefined, .min = .{}, .max = .{}, .cell_size = .{} };
+    defer DrawContext.init(.unicode);
+    for ([_]struct { method: vaxis.gwidth.Method, width: usize }{
+        .{ .method = .unicode, .width = 2 },
+        .{ .method = .wcwidth, .width = 4 },
+        .{ .method = .no_zwj, .width = 4 },
+    }) |case| {
+        DrawContext.init(case.method);
+        var iter = ctx.fittingIterator("👩‍🚀x", case.width);
+        try std.testing.expectEqual(case.width, iter.next().?.width);
+        try std.testing.expectEqual(@as(?vaxis.gwidth.FittingIterator.Item, null), iter.next());
+    }
 }
