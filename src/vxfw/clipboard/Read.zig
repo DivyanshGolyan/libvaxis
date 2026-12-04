@@ -7,6 +7,7 @@ const Result = clipboard.Result;
 
 const base64 = std.base64.standard;
 const chunk_limit = 4096;
+const offer_limit = 4096;
 const password_limit = base64.Encoder.calcSize(128);
 const header_limit = 512;
 
@@ -48,9 +49,19 @@ pub const Transaction = struct {
         primary: bool,
         password: [password_limit]u8 = undefined,
         password_len: usize = 0,
-        listed: bool = false,
-        preferred: ?Choice = null,
+        list: [offer_limit]u8 = undefined,
+        list_len: usize = 0,
         discarded: bool = false,
+
+        fn append(self: *Offer, payload: []const u8) bool {
+            const end = @min(self.list_len + chunk_limit, self.list.len);
+            const chunk = decodeChunk(self.list[self.list_len..end], payload) orelse return false;
+            for (chunk) |byte| {
+                if (!std.ascii.isPrint(byte) and !std.ascii.isWhitespace(byte)) return false;
+            }
+            self.list_len += chunk.len;
+            return true;
+        }
 
         fn token(self: *const Offer) []const u8 {
             return self.password[0..self.password_len];
@@ -214,34 +225,25 @@ pub const Transaction = struct {
                 } else offer.discarded = true;
             },
             .DATA => {
-                if (offer.discarded) return null;
-                if (offer.listed or !eql(frame.mime orelse "", "Lg==")) {
+                if (!offer.discarded and (!eql(frame.mime orelse "", "Lg==") or !offer.append(frame.payload))) {
                     offer.discarded = true;
-                    return null;
                 }
-                offer.listed = true;
-                var decoded: [chunk_limit]u8 = undefined;
-                const list = decodeChunk(&decoded, frame.payload) orelse {
-                    offer.discarded = true;
-                    return null;
-                };
-                for (list) |byte| if (!std.ascii.isPrint(byte) and !std.ascii.isWhitespace(byte)) {
-                    offer.discarded = true;
-                    return null;
-                };
-                offer.preferred = preferredChoice(self.choices, list, offer.primary);
             },
             .DONE => {
-                const completed = offer.*;
-                self.phase = .idle;
-                if (completed.discarded) return null;
-                const choice = completed.preferred orelse return null;
-                switch (choice) {
-                    .delegate => |mime| return .{ .deliver = .{ .generation = completed.epoch, .outcome = .{ .delegated = mime } } },
+                const choice = if (offer.discarded) null else preferredChoice(self.choices, offer.list[0..offer.list_len], offer.primary);
+                const generation = offer.epoch;
+                switch (choice orelse {
+                    self.phase = .idle;
+                    return null;
+                }) {
+                    .delegate => |mime| {
+                        self.phase = .idle;
+                        return .{ .deliver = .{ .generation = generation, .outcome = .{ .delegated = mime } } };
+                    },
                     .read => |read| {
                         self.next_id +%= 1;
-                        const request = makeRequest(self.next_id, completed.primary, completed.token(), read.mime);
-                        self.phase = .{ .read = .{ .epoch = completed.epoch, .id = self.next_id, .mime = read.mime, .limit = read.max_bytes } };
+                        const request = makeRequest(self.next_id, offer.primary, offer.token(), read.mime);
+                        self.phase = .{ .read = .{ .epoch = generation, .id = self.next_id, .mime = read.mime, .limit = read.max_bytes } };
                         return .{ .read = request };
                     },
                 }
@@ -451,6 +453,24 @@ test "SUI-122 OSC 5522 clipboard offers request only a supported representation"
                 try testing.expectEqual(null, result);
             }
         }
+    }
+    for ([_]usize{ offer_limit, offer_limit + 1 }) |size| {
+        var transaction: Transaction = .{ .choices = test_choices };
+        defer transaction.deinit(testing.allocator);
+        var storage: [offer_limit + 1]u8 = @splat(' ');
+        const list = storage[0..size];
+        @memcpy(list[0.."text/plain".len], "text/plain");
+        @memcpy(list[size - "image/png".len ..], "image/png");
+        const png_suffix = "/png";
+        const split = size - png_suffix.len;
+        try testInput(&transaction, 25, "type=read:status=OK");
+        try testChunk(&transaction, 25, "type=read:status=DATA:mime=Lg==;", list[0..split]);
+        try testChunk(&transaction, 25, "type=read:status=DATA:mime=Lg==;", list[split..]);
+        const effect = transaction.receive(testing.allocator, "type=read:status=DONE", 25);
+        if (size == offer_limit) {
+            const read = (effect orelse return error.TestExpectedClipboardRead).read;
+            try testing.expectEqualStrings("\x1b]5522;type=read:id=1;aW1hZ2UvcG5n\x1b\\", read.bytes());
+        } else try testing.expectEqual(null, effect);
     }
     {
         var transaction: Transaction = .{ .choices = test_choices };
