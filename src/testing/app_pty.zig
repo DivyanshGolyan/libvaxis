@@ -5,6 +5,7 @@ const Model = struct {
     input: *std.Io.Reader,
     output: *std.Io.Writer,
     check_termios: bool = false,
+    clipboard_ready: bool = false,
 
     fn widget(self: *Model) vxfw.Widget {
         return .{ .userdata = self, .eventHandler = handleEvent, .drawFn = draw };
@@ -19,7 +20,7 @@ const Model = struct {
                     self.check_termios = true;
                     ctx.quit = true;
                 }
-                if (key.matches('c', .{})) try ctx.addCmd(.{ .clipboard_mode = true });
+                if (key.matches('c', .{})) self.clipboard_ready = true;
                 if (key.matches('w', .{}) or key.matches('e', .{}) or key.matches('d', .{}) or key.matches('i', .{}) or key.matches('o', .{}) or key.matches('x', .{})) {
                     std.debug.print("fixture:in-handler\n", .{});
                     // The driver closes the master before releasing this callback.
@@ -36,11 +37,16 @@ const Model = struct {
                         ctx.quit = true;
                         return;
                     }
-                    try ctx.addCmd(.{ .clipboard_mode = true });
+                    self.clipboard_ready = true;
                 }
             },
             else => {},
         }
+    }
+
+    fn clipboardTarget(root: vxfw.Widget) ?u64 {
+        const self: *const Model = @ptrCast(@alignCast(root.userdata));
+        return if (self.clipboard_ready) 1 else null;
     }
 
     fn wake(_: *anyopaque, _: *vxfw.EventContext) !void {
@@ -63,7 +69,10 @@ pub fn main(init: std.process.Init) !void {
     var model: Model = .{ .input = &input.interface, .output = app.tty.writer() };
 
     var signal: vxfw.App.Wake = .{};
-    var opts: vxfw.App.Options = .{};
+    var opts: vxfw.App.Options = .{ .clipboard = .{
+        .currentTarget = Model.clipboardTarget,
+        .choices = &.{.{ .read = .{ .mime = .text, .max_bytes = 32 } }},
+    } };
     if (init.environ_map.contains("VAXIS_TEST_WAKE")) {
         opts.wake = .{ .signal = &signal, .userdata = &model, .callback = Model.wake };
         signal.notify(init.io);

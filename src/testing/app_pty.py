@@ -18,6 +18,10 @@ import unittest
 FIXTURE = sys.argv.pop(1)
 QUERY = b"\x1b[c"
 DA1 = b"\x1b[?1;2c"
+CLIPBOARD_QUERY = b"\x1b[?5522$p"
+CLIPBOARD_SUPPORTED = b"\x1b[?5522;2$y"
+CLIPBOARD_ENABLE = b"\x1b[?5522h"
+CLIPBOARD_DISABLE = b"\x1b[?5522l"
 READY = b"fixture:ready\n"
 IN_HANDLER = b"fixture:in-handler\n"
 
@@ -113,6 +117,8 @@ class AppPtyTests(unittest.TestCase):
         # Wait for the first render so idle hangup exercises input EOF,
         # after the initial resize and render have reached the terminal.
         self.session.wait_for("terminal", b"\x1b[?25l")
+        self.session.wait_for("terminal", CLIPBOARD_QUERY)
+        os.write(self.session.master, CLIPBOARD_SUPPORTED)
 
     def assert_result(self, expected, check_termios=False):
         session = self.session
@@ -175,7 +181,7 @@ class AppPtyTests(unittest.TestCase):
     def test_hangup_during_normal_quit_cleanup(self):
         self.finish_startup()
         os.write(self.session.master, b"c")
-        self.session.wait_for("terminal", b"\x1b[?5522h")
+        self.session.wait_for("terminal", CLIPBOARD_ENABLE)
         os.write(self.session.master, b"x")
         self.session.wait_for("stderr", IN_HANDLER)
         self.session.hangup()
@@ -186,7 +192,7 @@ class AppPtyTests(unittest.TestCase):
     def test_widget_disconnect_error_survives_failed_cleanup_write(self):
         self.finish_startup()
         os.write(self.session.master, b"c")
-        self.session.wait_for("terminal", b"\x1b[?5522h")
+        self.session.wait_for("terminal", CLIPBOARD_ENABLE)
         os.write(self.session.master, b"d")
         self.session.wait_for("stderr", IN_HANDLER)
         self.session.hangup()
@@ -197,7 +203,10 @@ class AppPtyTests(unittest.TestCase):
     def test_clean_exit_restores_termios(self):
         self.finish_startup()
         self.assertNotEqual(termios.tcgetattr(self.session.slave), self.original_termios)
+        os.write(self.session.master, b"c")
+        self.session.wait_for("terminal", CLIPBOARD_ENABLE)
         os.write(self.session.master, b"q")
+        self.session.wait_for("terminal", CLIPBOARD_DISABLE)
         self.assert_result(b"ok", check_termios=True)
 
 
