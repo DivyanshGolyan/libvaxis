@@ -756,7 +756,14 @@ test "a focus request made while handling focus_in is applied" {
         // A container hands the focus it receives to its child.
         fn handle(raw: *anyopaque, ctx: *vxfw.EventContext, event: vxfw.Event) anyerror!void {
             const self: *@This() = @ptrCast(@alignCast(raw));
-            if (event == .focus_in) if (self.child) |child| try ctx.requestFocus(child.widget());
+            switch (event) {
+                .focus_out => ctx.consumeEvent(),
+                .focus_in => {
+                    try testing.expect(!ctx.consume_event);
+                    if (self.child) |child| try ctx.requestFocus(child.widget());
+                },
+                else => {},
+            }
         }
 
         fn draw(_: *anyopaque, _: vxfw.DrawContext) Allocator.Error!vxfw.Surface {
