@@ -23,7 +23,7 @@ fn typeErasedDrawFn(ptr: *anyopaque, ctx: vxfw.DrawContext) Allocator.Error!vxfw
 
 pub fn draw(self: *const FlexColumn, ctx: vxfw.DrawContext) Allocator.Error!vxfw.Surface {
     const max_size = ctx.max.size();
-    if (self.children.len == 0) return vxfw.Surface.init(ctx.arena, self.widget(), ctx.min);
+    if (self.children.len == 0) return vxfw.Surface.init(ctx.cell_arena, self.widget(), ctx.min);
 
     const natural_heights = try ctx.arena.alloc(u16, self.children.len);
     var natural_height: u32 = 0;
@@ -31,10 +31,13 @@ pub fn draw(self: *const FlexColumn, ctx: vxfw.DrawContext) Allocator.Error!vxfw
     {
         var layout_arena = std.heap.ArenaAllocator.init(ctx.arena);
         defer layout_arena.deinit();
+        var layout_cells = std.heap.ArenaAllocator.init(ctx.cell_arena);
+        defer layout_cells.deinit();
         const layout_ctx: vxfw.DrawContext = .{
             .min = .{},
             .max = .{ .width = max_size.width },
             .arena = layout_arena.allocator(),
+            .cell_arena = layout_cells.allocator(),
             .cell_size = ctx.cell_size,
         };
         for (self.children, natural_heights) |child, *height| {
@@ -118,6 +121,7 @@ test FlexColumn {
     const flex_widget = flex_column.widget();
     const ctx: vxfw.DrawContext = .{
         .arena = arena.allocator(),
+        .cell_arena = arena.allocator(),
         .min = .{},
         .max = .{ .width = 16, .height = 16 },
         .cell_size = .{ .width = 10, .height = 20 },
@@ -171,6 +175,7 @@ test "FlexColumn fits natural children into a short viewport" {
     defer arena.deinit();
     const drawn = try column.widget().draw(.{
         .arena = arena.allocator(),
+        .cell_arena = arena.allocator(),
         .min = .{ .width = 6 },
         .max = .{ .width = 10, .height = 1 },
         .cell_size = .{},
@@ -193,6 +198,7 @@ test "FlexColumn crops tall surfaces and respects its minimum size" {
     defer arena.deinit();
     var ctx: vxfw.DrawContext = .{
         .arena = arena.allocator(),
+        .cell_arena = arena.allocator(),
         .min = .{ .width = 6, .height = 1 },
         .max = .{ .width = 10, .height = 1 },
         .cell_size = .{},
@@ -221,6 +227,7 @@ test "FlexColumn handles large natural heights and flex weights" {
     defer arena.deinit();
     var ctx: vxfw.DrawContext = .{
         .arena = arena.allocator(),
+        .cell_arena = arena.allocator(),
         .min = .{},
         .max = .{ .width = 0, .height = 513 },
         .cell_size = .{},

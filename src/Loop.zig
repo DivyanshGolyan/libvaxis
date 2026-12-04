@@ -25,6 +25,7 @@ pub fn Loop(comptime T: type) type {
         // Queued key text must outlive the input task, including on failure.
         cache: GraphemeCache = .{},
         resize_handler_installed: bool = false,
+        disambiguated_input: std.atomic.Value(bool) = .init(false),
 
         /// Initialize the event loop. This is an intrusive init so that we have
         /// a stable pointer to register signal callbacks with posix TTYs
@@ -35,6 +36,11 @@ pub fn Loop(comptime T: type) type {
                 .vaxis = vx,
                 .queue = .init(io),
             };
+        }
+
+        /// Publish only after a terminal has accepted the all-keys keyboard mode.
+        pub fn setDisambiguatedInput(self: *Self) void {
+            self.disambiguated_input.store(true, .release);
         }
 
         pub fn installResizeHandler(self: *Self) !void {
@@ -140,7 +146,7 @@ pub fn Loop(comptime T: type) type {
         }
 
         fn inputFailed(self: *Self, err: anyerror) void {
-            if (err != error.Canceled and err != error.Closed)
+            if (err != error.Canceled and err != error.Closed and err != error.EndOfStream)
                 log.warn("input stopped: {s}", .{@errorName(err)});
             self.queue.close(if (err == error.Canceled) error.Closed else err);
         }
@@ -172,6 +178,10 @@ pub fn Loop(comptime T: type) type {
             switch (builtin.os.tag) {
                 .windows => try self.runWindows(self.tty, paste_allocator),
                 else => {
+                    var clipboard_supported = false;
+                    var osc_5522: Parser.Osc5522 = .{};
+                    if (@hasField(Event, "osc_5522")) parser.osc_5522 = &osc_5522;
+
                     // get our initial winsize
                     const winsize = try self.tty.getWinsize();
                     if (@hasField(Event, "winsize")) {
@@ -194,15 +204,9 @@ pub fn Loop(comptime T: type) type {
                         const n = read_start + bytes_read;
                         var seq_start: usize = 0;
                         while (seq_start < n) {
-                            if (n - seq_start == 1 and buf[seq_start] == 0x1b) {
-                                // Preserve ESC only when continuation bytes are already queued.
-                                var poll_fds = [1]std.posix.pollfd{.{
-                                    .fd = self.tty.fd.handle,
-                                    .events = std.posix.POLL.IN,
-                                    .revents = 0,
-                                }};
-                                _ = std.posix.poll(&poll_fds, 0) catch 0;
-                                if (poll_fds[0].revents & std.posix.POLL.IN != 0) {
+                            if (n - seq_start == 1 and buf[seq_start] == 0x1b and !osc_5522.inProgress()) {
+                                const disambiguated = self.disambiguated_input.load(.acquire);
+                                if (retainEscapePrefix(self.tty.fd.handle, disambiguated, clipboard_supported, PosixPoll{})) {
                                     buf[0] = buf[seq_start];
                                     read_start = 1;
                                     continue :read_loop;
@@ -216,6 +220,11 @@ pub fn Loop(comptime T: type) type {
                                 read_start = 0;
                                 continue :read_loop;
                             };
+                            if (result.n == 0 and result.event != null and result.event.? == .osc_5522_invalid) {
+                                // The next escape unframed the OSC and still belongs to the decoder.
+                                try handleEventGeneric(self, self.vaxis, &self.cache, Event, .osc_5522_invalid, paste_allocator);
+                                continue;
+                            }
                             if (result.n == 0) {
                                 // copy the read to the beginning. We don't use memcpy because
                                 // this could be overlapping, and it's also rare
@@ -230,6 +239,9 @@ pub fn Loop(comptime T: type) type {
                             seq_start += result.n;
 
                             const event = result.event orelse continue;
+                            if (event == .clipboard_protocol) {
+                                clipboard_supported = parser.osc_5522 != null and event.clipboard_protocol;
+                            }
                             try handleEventGeneric(self, self.vaxis, &self.cache, Event, event, paste_allocator);
                         }
                     }
@@ -237,6 +249,48 @@ pub fn Loop(comptime T: type) type {
             }
         }
     };
+}
+
+const PosixPoll = struct {
+    fn wait(_: PosixPoll, fds: []std.posix.pollfd, timeout: i32) !usize {
+        return std.posix.poll(fds, timeout);
+    }
+};
+
+fn retainEscapePrefix(fd: std.posix.fd_t, disambiguated: bool, clipboard_supported: bool, poller: anytype) bool {
+    // A terminal which reports keys as CSI and supports clipboard replies
+    // can send a delayed sequence opener without it being a physical key.
+    if (disambiguated and clipboard_supported) return true;
+
+    var fds = [1]std.posix.pollfd{.{ .fd = fd, .events = std.posix.POLL.IN, .revents = 0 }};
+    _ = poller.wait(&fds, if (disambiguated) 25 else 0) catch 0;
+    return fds[0].revents & std.posix.POLL.IN != 0;
+}
+
+test "SUI-196 OSC 5522 report-all Escape survives a delayed read without changing legacy input" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const Poll = struct {
+        arrival_ms: ?i32,
+        fn wait(self: @This(), fds: []std.posix.pollfd, timeout: i32) !usize {
+            if (self.arrival_ms) |arrival| if (arrival <= timeout) {
+                fds[0].revents = std.posix.POLL.IN;
+                return 1;
+            };
+            return 0;
+        }
+    };
+    for ([_]struct { report_all: bool, clipboard: bool, arrival: ?i32, retain: bool }{
+        .{ .report_all = true, .clipboard = true, .arrival = 80, .retain = true },
+        .{ .report_all = true, .clipboard = true, .arrival = null, .retain = true },
+        .{ .report_all = true, .clipboard = false, .arrival = 25, .retain = true },
+        .{ .report_all = true, .clipboard = false, .arrival = 26, .retain = false },
+        .{ .report_all = true, .clipboard = false, .arrival = null, .retain = false },
+        .{ .report_all = false, .clipboard = true, .arrival = null, .retain = false },
+        .{ .report_all = false, .clipboard = false, .arrival = 0, .retain = true },
+        .{ .report_all = false, .clipboard = false, .arrival = 1, .retain = false },
+    }) |case| {
+        try std.testing.expectEqual(case.retain, retainEscapePrefix(0, case.report_all, case.clipboard, Poll{ .arrival_ms = case.arrival }));
+    }
 }
 
 const ReadRetry = struct {
@@ -299,6 +353,23 @@ pub fn handleEventGeneric(self: anytype, vx: *Vaxis, cache: *GraphemeCache, Even
                 return self.postEvent(.{ .paste = text });
             }
             if (paste_allocator) |allocator| allocator.free(text);
+            return;
+        },
+        .clipboard_protocol => |supported| {
+            if (@hasField(Event, "clipboard_protocol")) return self.postEvent(.{ .clipboard_protocol = supported });
+            return;
+        },
+        .osc_5522_invalid => {
+            if (@hasField(Event, "osc_5522_invalid")) return self.postEvent(.osc_5522_invalid);
+            return;
+        },
+        .osc_5522 => |payload| {
+            if (@hasField(Event, "osc_5522")) {
+                const allocator = paste_allocator orelse return;
+                const owned = try allocator.dupe(u8, payload);
+                errdefer allocator.free(owned);
+                return self.postEvent(.{ .osc_5522 = owned });
+            }
             return;
         },
         .terminal_version => |identity| {
@@ -410,7 +481,7 @@ pub fn handleEventGeneric(self: anytype, vx: *Vaxis, cache: *GraphemeCache, Even
                         return self.postEvent(.{ .color_report = report });
                     }
                 },
-                .cursor_position, .paste_start, .paste_end, .paste, .terminal_version => unreachable, // handled above on all platforms
+                .cursor_position, .paste_start, .paste_end, .paste, .clipboard_protocol, .osc_5522, .osc_5522_invalid, .terminal_version => unreachable, // handled above on all platforms
                 .color_scheme => |scheme| {
                     if (@hasField(Event, "color_scheme")) {
                         return self.postEvent(.{ .color_scheme = scheme });

@@ -17,6 +17,7 @@ tty: vaxis.Tty,
 vx: vaxis.Vaxis,
 timers: std.ArrayList(vxfw.Tick),
 wants_focus: ?vxfw.Widget,
+clipboard_mode: bool = false,
 
 /// Runtime options
 pub const Options = struct {
@@ -28,10 +29,12 @@ pub const Options = struct {
 /// object on the heap. Call destroy when the app is complete to reset terminal state and release
 /// resources
 pub fn init(io: std.Io, allocator: Allocator, env_map: *std.process.Environ.Map, buffer: []u8) !App {
+    var tty = try vaxis.Tty.init(io, buffer);
+    errdefer tty.deinit();
     return .{
         .io = io,
         .allocator = allocator,
-        .tty = try vaxis.Tty.init(io, buffer),
+        .tty = tty,
         .vx = try vaxis.init(io, allocator, env_map, .{
             .system_clipboard_allocator = allocator,
             .kitty_keyboard_flags = .{
@@ -55,7 +58,14 @@ pub fn run(self: *App, widget: vxfw.Widget, opts: Options) anyerror!void {
 
     var loop: EventLoop = .init(self.io, tty, vx);
     try loop.start();
-    defer loop.stop();
+    defer {
+        self.setClipboardMode(false) catch {};
+        loop.stop();
+        while (loop.tryEvent() catch null) |event| switch (event) {
+            .osc_5522, .paste => |payload| self.allocator.free(payload),
+            else => {},
+        };
+    }
 
     // Send the init event
     try loop.postEvent(.init);
@@ -64,6 +74,8 @@ pub fn run(self: *App, widget: vxfw.Widget, opts: Options) anyerror!void {
 
     try vx.enterAltScreen(tty.writer());
     try vx.queryTerminal(tty.writer(), .fromSeconds(1));
+    if (vx.state.kitty_keyboard and vx.opts.kitty_keyboard_flags.disambiguate and vx.opts.kitty_keyboard_flags.report_all_as_ctl_seqs) loop.setDisambiguatedInput();
+    if (@import("builtin").os.tag != .windows) try self.clipboardOutput("\x1b[?5522$p");
     try vx.setBracketedPaste(tty.writer(), true);
     try vx.subscribeToColorSchemeUpdates(tty.writer());
 
@@ -88,6 +100,8 @@ pub fn run(self: *App, widget: vxfw.Widget, opts: Options) anyerror!void {
     // Set up arena and context
     var arena = std.heap.ArenaAllocator.init(self.allocator);
     defer arena.deinit();
+    var cell_arena = std.heap.ArenaAllocator.init(self.allocator);
+    defer cell_arena.deinit();
 
     var mouse_handler = MouseHandler.init(widget);
     defer mouse_handler.deinit(self.allocator);
@@ -126,11 +140,7 @@ pub fn run(self: *App, widget: vxfw.Widget, opts: Options) anyerror!void {
         try self.dispatchEvents(&loop, &ctx, &mouse_handler, &focus_handler);
 
         // If we have a focus change, handle that event before we layout
-        if (self.wants_focus) |wants_focus| {
-            try focus_handler.focusWidget(&ctx, wants_focus);
-            try self.handleCommand(&ctx.cmds);
-            self.wants_focus = null;
-        }
+        try self.updateFocus(&ctx, &focus_handler);
 
         // Check if we should quit
         if (ctx.quit) return;
@@ -145,28 +155,32 @@ pub fn run(self: *App, widget: vxfw.Widget, opts: Options) anyerror!void {
 
         const surface: vxfw.Surface = blk: {
             // Draw the root widget
-            const surface = try self.doLayout(widget, &arena);
+            const surface = try self.doLayout(widget, &arena, &cell_arena);
 
             // Check if any hover or mouse effects changed
             try mouse_handler.updateMouse(self, surface, &ctx);
             // Our focus may have changed. Handle that here
-            if (self.wants_focus) |wants_focus| {
-                try focus_handler.focusWidget(&ctx, wants_focus);
-                try self.handleCommand(&ctx.cmds);
-                self.wants_focus = null;
-            }
+            try self.updateFocus(&ctx, &focus_handler);
 
             assert(ctx.cmds.items.len == 0);
             if (!ctx.redraw) break :blk surface;
             // If updating the mouse required a redraw, we do the layout again
-            break :blk try self.doLayout(widget, &arena);
+            break :blk try self.doLayout(widget, &arena, &cell_arena);
         };
 
         // Store the last frame
         mouse_handler.last_frame = surface;
         // Update the focus handler list
         try focus_handler.update(self.allocator, surface);
-        try self.render(surface, focus_handler.focused_widget);
+        try self.render(surface, focus_handler.focused_widget, &cell_arena);
+    }
+}
+
+fn updateFocus(self: *App, ctx: *vxfw.EventContext, handler: *FocusHandler) anyerror!void {
+    while (self.wants_focus) |widget| {
+        self.wants_focus = null;
+        try handler.focusWidget(ctx, widget);
+        try self.handleCommand(&ctx.cmds);
     }
 }
 
@@ -180,7 +194,13 @@ fn dispatchEvents(
     // Bound the batch so continuously arriving input cannot starve frames
     // or timers. tryEvent releases the queue mutex before handlers run.
     for (0..loop.queue.buf.len) |_| {
-        const event = try loop.tryEvent() orelse break;
+        const event = (loop.tryEvent() catch |err| switch (err) {
+            error.EndOfStream => {
+                ctx.quit = true;
+                return;
+            },
+            else => return err,
+        }) orelse break;
         defer resetEventState(ctx);
         switch (event) {
             .key_press => {
@@ -197,6 +217,12 @@ fn dispatchEvents(
                 try self.handleCommand(&ctx.cmds);
             },
             .mouse => |mouse| try mouse_handler.handleMouse(self, ctx, mouse),
+            .clipboard_protocol, .osc_5522, .osc_5522_invalid => {
+                defer if (event == .osc_5522) self.allocator.free(event.osc_5522);
+                ctx.phase = .at_target;
+                try focus_handler.root.handleEvent(ctx, event);
+                try self.handleCommand(&ctx.cmds);
+            },
             .winsize => |ws| {
                 try self.vx.resize(self.allocator, self.tty.writer(), ws);
                 ctx.redraw = true;
@@ -214,19 +240,21 @@ fn doLayout(
     self: *App,
     widget: vxfw.Widget,
     arena: *std.heap.ArenaAllocator,
+    cell_arena: *std.heap.ArenaAllocator,
 ) !vxfw.Surface {
     const vx = &self.vx;
 
     const draw_context: vxfw.DrawContext = .{
         .arena = arena.allocator(),
+        .cell_arena = cell_arena.allocator(),
         .min = .{ .width = 0, .height = 0 },
         .max = .{
             .width = @intCast(vx.screen.width),
             .height = @intCast(vx.screen.height),
         },
         .cell_size = .{
-            .width = vx.screen.width_pix / vx.screen.width,
-            .height = vx.screen.height_pix / vx.screen.height,
+            .width = if (vx.screen.width == 0) 0 else vx.screen.width_pix / vx.screen.width,
+            .height = if (vx.screen.height == 0) 0 else vx.screen.height_pix / vx.screen.height,
         },
     };
     return widget.draw(draw_context);
@@ -236,7 +264,11 @@ fn render(
     self: *App,
     surface: vxfw.Surface,
     focused_widget: vxfw.Widget,
+    cell_arena: *std.heap.ArenaAllocator,
 ) !void {
+    // The tree's metadata stays alive for event dispatch, but its cells are no
+    // longer needed once vx.render has emitted the frame. Release even on error.
+    defer _ = cell_arena.reset(.free_all);
     const vx = &self.vx;
     const tty = &self.tty;
 
@@ -249,7 +281,7 @@ fn render(
         .width = surface.size.width,
         .height = surface.size.height,
     });
-    surface.render(root_win, focused_widget);
+    try surface.render(root_win, focused_widget);
 
     try vx.render(tty.writer());
 }
@@ -259,15 +291,38 @@ fn addTick(self: *App, tick: vxfw.Tick) Allocator.Error!void {
     std.sort.insertion(vxfw.Tick, self.timers.items, {}, vxfw.Tick.lessThan);
 }
 
-fn handleCommand(self: *App, cmds: *vxfw.CommandList) Allocator.Error!void {
-    defer cmds.clearRetainingCapacity();
+fn setClipboardMode(self: *App, enabled: bool) std.Io.Writer.Error!void {
+    if (self.clipboard_mode == enabled) return;
+    // Reset on exit even if enabling failed after a partial TTY write.
+    if (enabled) self.clipboard_mode = true;
+    try self.clipboardOutput(if (enabled) "\x1b[?5522h" else "\x1b[?5522l");
+    self.clipboard_mode = enabled;
+}
+
+fn clipboardOutput(self: *App, bytes: []const u8) std.Io.Writer.Error!void {
+    const writer = self.tty.writer();
+    try writer.writeAll(bytes);
+    try writer.flush();
+}
+
+fn handleCommand(self: *App, cmds: *vxfw.CommandList) (Allocator.Error || std.Io.Writer.Error)!void {
+    defer {
+        for (cmds.items) |cmd| switch (cmd) {
+            .copy_to_clipboard, .set_title => |content| self.allocator.free(content),
+            .notify => |notification| {
+                if (notification.title) |title| self.allocator.free(title);
+                self.allocator.free(notification.body);
+            },
+            else => {},
+        };
+        cmds.clearRetainingCapacity();
+    }
     for (cmds.items) |cmd| {
         switch (cmd) {
             .tick => |tick| try self.addTick(tick),
             .set_mouse_shape => |shape| self.vx.setMouseShape(shape),
             .request_focus => |widget| self.wants_focus = widget,
             .copy_to_clipboard => |content| {
-                defer self.allocator.free(content);
                 self.vx.copyToSystemClipboard(self.tty.writer(), content, self.allocator) catch |err| {
                     switch (err) {
                         error.OutOfMemory => return Allocator.Error.OutOfMemory,
@@ -275,8 +330,9 @@ fn handleCommand(self: *App, cmds: *vxfw.CommandList) Allocator.Error!void {
                     }
                 };
             },
+            .clipboard_mode => |enabled| try self.setClipboardMode(enabled),
+            .clipboard_output => |output| try self.clipboardOutput(output.bytes()),
             .set_title => |title| {
-                defer self.allocator.free(title);
                 self.vx.setTitle(self.tty.writer(), title) catch |err| {
                     std.log.err("set_title error: {}", .{err});
                 };
@@ -286,11 +342,6 @@ fn handleCommand(self: *App, cmds: *vxfw.CommandList) Allocator.Error!void {
                 self.vx.notify(self.tty.writer(), notification.title, notification.body) catch |err| {
                     std.log.err("notify error: {}", .{err});
                 };
-                const alloc = self.allocator;
-                if (notification.title) |title| {
-                    alloc.free(title);
-                }
-                alloc.free(notification.body);
             },
             .query_color => |kind| {
                 self.vx.queryColor(self.tty.writer(), kind) catch |err| {
@@ -593,10 +644,15 @@ const FocusHandler = struct {
         assert(widget.eventHandler != null);
         if (self.focused_widget.eql(widget)) return;
 
+        defer resetEventState(ctx);
         ctx.phase = .at_target;
+        ctx.consume_event = false;
         try self.focused_widget.handleEvent(ctx, .focus_out);
         self.focused_widget = widget;
+        ctx.phase = .at_target;
+        ctx.consume_event = false;
         try self.focused_widget.handleEvent(ctx, .focus_in);
+        ctx.redraw = true;
     }
 
     fn handleEvent(self: *FocusHandler, ctx: *vxfw.EventContext, event: vxfw.Event) anyerror!void {
@@ -626,6 +682,239 @@ const FocusHandler = struct {
         }
     }
 };
+
+test "TextArea render releases cells while focus metadata and editor storage survive" {
+    // Upstream has a single frame arena. This additionally exercises the real
+    // release path when built with a separate cell arena, without requiring it.
+    if (@hasField(vxfw.DrawContext, "cell_arena")) {
+        const testing = std.testing;
+        const Root = struct {
+            area: *vxfw.TextArea,
+
+            fn widget(self: *@This()) Widget {
+                return .{ .userdata = self, .drawFn = draw };
+            }
+
+            fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) Allocator.Error!vxfw.Surface {
+                const self: *@This() = @ptrCast(@alignCast(raw));
+                const children = try ctx.arena.alloc(vxfw.SubSurface, 1);
+                children[0] = .{
+                    .origin = .{ .row = 1, .col = 1 },
+                    .surface = try self.area.draw(ctx.withConstraints(.{}, .{ .width = 3, .height = 2 })),
+                };
+                return .{ .size = ctx.max.size(), .widget = self.widget(), .buffer = &.{}, .children = children };
+            }
+        };
+        var env = try testing.environ.createMap(testing.allocator);
+        defer env.deinit();
+        var tty_buffer: [128]u8 = undefined;
+        var app = try App.init(testing.io, testing.allocator, &env, &tty_buffer);
+        defer app.deinit();
+        try app.vx.resize(testing.allocator, app.tty.writer(), .{ .cols = 5, .rows = 4, .x_pixel = 50, .y_pixel = 40 });
+        var arena = std.heap.ArenaAllocator.init(testing.allocator);
+        defer arena.deinit();
+        var cells = std.heap.ArenaAllocator.init(testing.allocator);
+        defer cells.deinit();
+        var storage: [80]u8 = undefined;
+        var area = vxfw.TextArea.init(&storage);
+        _ = area.setText("abc", 3);
+        var root: Root = .{ .area = &area };
+        var ctx: vxfw.EventContext = .{ .io = testing.io, .alloc = testing.allocator, .cmds = .empty };
+        defer ctx.cmds.deinit(testing.allocator);
+        for (0..2) |frame| {
+            try testing.expectEqual(@as(usize, 0), cells.queryCapacity());
+            _ = arena.reset(.free_all);
+            const surface = try app.doLayout(root.widget(), &arena, &cells);
+            try testing.expect(cells.queryCapacity() > 0);
+            var focus = FocusHandler.init(testing.allocator, root.widget());
+            defer focus.deinit(testing.allocator);
+            focus.focused_widget = area.widget();
+            try focus.update(testing.allocator, surface);
+            const view = area.viewport();
+            try app.render(surface, focus.focused_widget, &cells);
+            try testing.expectEqual(@as(usize, 0), cells.queryCapacity());
+            try testing.expect(arena.queryCapacity() > 0);
+            try testing.expectEqualStrings("a", app.vx.screen.readCell(1, 1).?.char.grapheme);
+            try testing.expectEqualDeep(view, area.viewport());
+            // Event dispatch uses the surviving surface tree, not released cells.
+            ctx.consume_event = false;
+            try focus.handleEvent(&ctx, .{ .key_press = .{ .codepoint = 'x', .text = "x" } });
+            try testing.expectEqualStrings(if (frame == 0) "abcx" else "abcxx", area.text());
+        }
+    }
+}
+
+test "a focus request made while handling focus_in is applied" {
+    const testing = std.testing;
+    const Node = struct {
+        child: ?*@This() = null,
+
+        fn widget(self: *@This()) Widget {
+            return .{ .userdata = self, .eventHandler = handle, .drawFn = draw };
+        }
+
+        // A container hands the focus it receives to its child.
+        fn handle(raw: *anyopaque, ctx: *vxfw.EventContext, event: vxfw.Event) anyerror!void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            switch (event) {
+                .focus_out => ctx.consumeEvent(),
+                .focus_in => {
+                    try testing.expect(!ctx.consume_event);
+                    if (self.child) |child| try ctx.requestFocus(child.widget());
+                },
+                else => {},
+            }
+        }
+
+        fn draw(_: *anyopaque, _: vxfw.DrawContext) Allocator.Error!vxfw.Surface {
+            unreachable;
+        }
+    };
+    var app: App = .{
+        .io = testing.io,
+        .allocator = testing.allocator,
+        .tty = undefined,
+        .vx = undefined,
+        .timers = .empty,
+        .wants_focus = null,
+    };
+    var leaf: Node = .{};
+    var screen: Node = .{ .child = &leaf };
+    var root: Node = .{};
+    var focus = FocusHandler.init(testing.allocator, root.widget());
+    defer focus.deinit(testing.allocator);
+    var ctx: vxfw.EventContext = .{ .io = testing.io, .alloc = testing.allocator, .cmds = .empty };
+    defer ctx.cmds.deinit(testing.allocator);
+
+    app.wants_focus = screen.widget();
+    try app.updateFocus(&ctx, &focus);
+    try testing.expect(focus.focused_widget.eql(leaf.widget()));
+    try testing.expectEqual(@as(?Widget, null), app.wants_focus);
+}
+
+test "focus requests redraw the cursor and route the next input batch" {
+    const testing = std.testing;
+    const Inert = struct {
+        keys: usize = 0,
+
+        fn handle(raw: *anyopaque, _: *vxfw.EventContext, event: vxfw.Event) anyerror!void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            if (event == .key_press) self.keys += 1;
+        }
+
+        fn draw(raw: *anyopaque, _: vxfw.DrawContext) Allocator.Error!vxfw.Surface {
+            return .empty(.{ .userdata = raw, .eventHandler = handle, .drawFn = draw });
+        }
+    };
+    const Root = struct {
+        target: Widget = undefined,
+        first: *vxfw.TextArea,
+        second: *vxfw.TextArea,
+        inert: Widget,
+
+        fn widget(self: *@This()) Widget {
+            return .{ .userdata = self, .captureHandler = handle, .eventHandler = handle, .drawFn = draw };
+        }
+
+        fn handle(raw: *anyopaque, ctx: *vxfw.EventContext, event: vxfw.Event) anyerror!void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            if (event == .app) {
+                const target = if (std.mem.eql(u8, event.app.name, "same")) self.widget() else self.target;
+                try ctx.requestFocus(target);
+                ctx.consumeEvent();
+            }
+        }
+
+        fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) Allocator.Error!vxfw.Surface {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            const children = try ctx.arena.alloc(vxfw.SubSurface, 3);
+            const child_ctx = ctx.withConstraints(.{}, .{ .width = 4, .height = 1 });
+            children[0] = .{ .origin = .{ .row = 0, .col = 0 }, .surface = try self.first.draw(child_ctx) };
+            children[1] = .{ .origin = .{ .row = 1, .col = 0 }, .surface = try self.second.draw(child_ctx) };
+            children[2] = .{ .origin = .{ .row = 2, .col = 0 }, .surface = try self.inert.draw(child_ctx) };
+            return .{ .size = ctx.max.size(), .widget = self.widget(), .buffer = &.{}, .children = children };
+        }
+    };
+    var env = try testing.environ.createMap(testing.allocator);
+    defer env.deinit();
+    var tty_buffer: [128]u8 = undefined;
+    var app = try App.init(testing.io, testing.allocator, &env, &tty_buffer);
+    defer app.deinit();
+    try app.vx.resize(testing.allocator, app.tty.writer(), .{ .cols = 4, .rows = 3, .x_pixel = 40, .y_pixel = 30 });
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var cells = std.heap.ArenaAllocator.init(testing.allocator);
+    defer cells.deinit();
+    var loop: EventLoop = .init(testing.io, &app.tty, &app.vx);
+    var first_buffer: [8]u8 = undefined;
+    var second_buffer: [8]u8 = undefined;
+    var first = vxfw.TextArea.init(&first_buffer);
+    var second = vxfw.TextArea.init(&second_buffer);
+    var inert: Inert = .{};
+    var root: Root = .{ .first = &first, .second = &second, .inert = .{
+        .userdata = &inert,
+        .eventHandler = Inert.handle,
+        .drawFn = Inert.draw,
+    } };
+    const widget = root.widget();
+    var mouse = MouseHandler.init(widget);
+    defer mouse.deinit(testing.allocator);
+    var focus = FocusHandler.init(testing.allocator, widget);
+    defer focus.deinit(testing.allocator);
+    const initial_surface = try app.doLayout(widget, &arena, &cells);
+    try focus.update(testing.allocator, initial_surface);
+    try app.render(initial_surface, focus.focused_widget, &cells);
+    var ctx: vxfw.EventContext = .{ .io = testing.io, .alloc = testing.allocator, .cmds = .empty, .redraw = false };
+    defer ctx.cmds.deinit(testing.allocator);
+
+    // The initial root already has focus. Requesting it again is a no-op.
+    root.target = widget;
+    try loop.postEvent(.{ .app = .{ .name = "focus" } });
+    try app.dispatchEvents(&loop, &ctx, &mouse, &focus);
+    try app.updateFocus(&ctx, &focus);
+    try testing.expect(!ctx.redraw);
+
+    const Case = struct {
+        target: Widget,
+        cursor_row: ?u16 = null,
+        send_key: bool = false,
+        second_text: []const u8 = "",
+    };
+    for ([_]Case{
+        .{ .target = root.inert, .send_key = true },
+        .{ .target = first.widget(), .cursor_row = 0 },
+        .{ .target = second.widget(), .cursor_row = 1, .send_key = true, .second_text = "x" },
+        .{ .target = widget, .second_text = "x" },
+        .{ .target = second.widget(), .cursor_row = 1, .send_key = true, .second_text = "x" },
+    }) |case| {
+        root.target = case.target;
+        if (case.target.eql(root.inert)) try loop.postEvent(.{ .app = .{ .name = "same" } });
+        if (focus.focused_widget.eql(first.widget())) {
+            // A local transaction makes TextArea consume its blur notification.
+            _ = first.apply(.beginPaste);
+        }
+        try loop.postEvent(.{ .app = .{ .name = "focus" } });
+        try app.dispatchEvents(&loop, &ctx, &mouse, &focus);
+        try app.updateFocus(&ctx, &focus);
+        try testing.expect(ctx.redraw);
+
+        ctx.redraw = false;
+        _ = arena.reset(.free_all);
+        const surface = try app.doLayout(widget, &arena, &cells);
+        try focus.update(testing.allocator, surface);
+        try app.render(surface, focus.focused_widget, &cells);
+        try testing.expectEqual(case.cursor_row != null, app.vx.screen.cursor_vis);
+        if (case.cursor_row) |row| try testing.expectEqual(row, app.vx.screen.cursor.row);
+        if (case.send_key) try loop.postEvent(.{ .key_press = .{ .codepoint = 'x', .text = "x" } });
+        try app.dispatchEvents(&loop, &ctx, &mouse, &focus);
+        try testing.expectEqualStrings("", first.text());
+        try testing.expect(first.paste_state == null);
+        try testing.expectEqualStrings(case.second_text, second.text());
+        if (case.target.eql(root.inert)) try testing.expectEqual(@as(usize, 1), inert.keys);
+        if (case.target.eql(second.widget())) second.bindings = .none;
+        ctx.redraw = false;
+    }
+}
 
 test "FocusHandler: removed focus falls back to root without calling the removed widget" {
     const testing = std.testing;
@@ -809,6 +1098,46 @@ test "event dispatch unlocks before handlers and yields a continuously replenish
     try testing.expectEqual(1, test_widget.ticks);
 }
 
+test "terminal EOF quits but other input errors and callback EOF propagate" {
+    const testing = std.testing;
+    var app: App = .{
+        .io = testing.io,
+        .allocator = testing.allocator,
+        .tty = undefined,
+        .vx = undefined,
+        .timers = .empty,
+        .wants_focus = null,
+    };
+    defer app.timers.deinit(testing.allocator);
+    var loop: EventLoop = .init(testing.io, &app.tty, &app.vx);
+    const text: vxfw.Text = .{ .text = "" };
+    var widget = text.widget();
+    widget.eventHandler = struct {
+        fn event(_: *anyopaque, _: *vxfw.EventContext, _: vxfw.Event) !void {
+            return error.EndOfStream;
+        }
+    }.event;
+    var mouse = MouseHandler.init(widget);
+    defer mouse.deinit(testing.allocator);
+    var focus = FocusHandler.init(testing.allocator, widget);
+    defer focus.deinit(testing.allocator);
+    try focus.path_to_focused.append(testing.allocator, widget);
+    var ctx: vxfw.EventContext = .{ .io = testing.io, .alloc = testing.allocator, .cmds = .empty };
+    defer ctx.cmds.deinit(testing.allocator);
+    loop.queue.close(error.EndOfStream);
+    try app.dispatchEvents(&loop, &ctx, &mouse, &focus);
+    try testing.expect(ctx.quit);
+    ctx.quit = false;
+    loop.queue.reopen();
+    loop.queue.close(error.InputOutput);
+    try testing.expectError(error.InputOutput, app.dispatchEvents(&loop, &ctx, &mouse, &focus));
+    try testing.expect(!ctx.quit);
+    loop.queue.reopen();
+    try loop.postEvent(.{ .key_press = .{ .codepoint = 'x' } });
+    try testing.expectError(error.EndOfStream, app.dispatchEvents(&loop, &ctx, &mouse, &focus));
+    try testing.expect(!ctx.quit);
+}
+
 test "timer consume does not leak to the next event" {
     const testing = std.testing;
 
@@ -861,6 +1190,15 @@ test "timer consume does not leak to the next event" {
     try testing.expect(ctx.redraw);
     try testing.expect(!ctx.consume_event);
     try testing.expectEqual(vxfw.EventContext.Phase.capturing, ctx.phase);
+}
+
+test "init releases the terminal when Vaxis fails to initialize" {
+    var env = try std.testing.environ.createMap(std.testing.allocator);
+    defer env.deinit();
+    var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 0 });
+    // The test terminal allocates from the testing allocator, which reports
+    // it as a leak if init fails without releasing it.
+    try std.testing.expectError(error.OutOfMemory, App.init(std.testing.io, failing.allocator(), &env, &.{}));
 }
 
 test "MouseHandler: negative coordinates leave the hovered widget" {
@@ -949,6 +1287,203 @@ test "MouseHandler: negative coordinates leave the hovered widget" {
     try testing.expectEqual(2, test_widget.mouse_leaves);
 }
 
+test "App layout returns from zero width and zero height" {
+    const Probe = struct {
+        cells: vxfw.Size = .{},
+
+        fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) Allocator.Error!vxfw.Surface {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.cells = ctx.cell_size;
+            return vxfw.Surface.init(ctx.cell_arena, .{ .userdata = self, .drawFn = draw }, ctx.max.size());
+        }
+    };
+    var app: App = undefined;
+    // Layout reads only screen geometry; this test needs no terminal custody.
+    app.vx.screen = .{ .width_pix = 800, .height_pix = 240 };
+    var probe: Probe = .{};
+    const widget: Widget = .{ .userdata = &probe, .drawFn = Probe.draw };
+    for ([_]vxfw.Size{ .{ .width = 0, .height = 1 }, .{ .width = 1, .height = 0 } }) |empty| {
+        var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+        defer arena.deinit();
+        var cell_arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+        defer cell_arena.deinit();
+        app.vx.screen.width = empty.width;
+        app.vx.screen.height = empty.height;
+        const hidden = try app.doLayout(widget, &arena, &cell_arena);
+        try std.testing.expectEqual(empty, hidden.size);
+        try std.testing.expectEqual(@as(usize, 0), hidden.buffer.len);
+        try std.testing.expectEqual(@as(u16, if (empty.width == 0) 0 else 800), probe.cells.width);
+        try std.testing.expectEqual(@as(u16, if (empty.height == 0) 0 else 240), probe.cells.height);
+        app.vx.screen.width = 80;
+        app.vx.screen.height = 24;
+        const visible = try app.doLayout(widget, &arena, &cell_arena);
+        try std.testing.expectEqual(vxfw.Size{ .width = 80, .height = 24 }, visible.size);
+        try std.testing.expectEqual(@as(usize, 1920), visible.buffer.len);
+        try std.testing.expectEqual(vxfw.Size{ .width = 10, .height = 10 }, probe.cells);
+    }
+}
+
+test "render frees cell buffers between frames and preserves mouse and focus dispatch" {
+    const testing = std.testing;
+    const Observed = struct {
+        mouse_events: usize = 0,
+        key_events: usize = 0,
+        local: vxfw.Point = .{ .row = 0, .col = 0 },
+    };
+    const Child = struct {
+        observed: *Observed,
+        label: []const u8,
+
+        fn widget(self: *@This()) Widget {
+            return .{ .userdata = self, .drawFn = draw, .eventHandler = handle };
+        }
+
+        fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) Allocator.Error!vxfw.Surface {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            const surface = try vxfw.Surface.init(ctx.cell_arena, self.widget(), ctx.max.size());
+            surface.writeCell(0, 0, .{ .char = .{ .grapheme = self.label[0..1] } });
+            return surface;
+        }
+
+        fn handle(raw: *anyopaque, ctx: *vxfw.EventContext, event: vxfw.Event) !void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            // Both the widget and its label belong to the metadata arena.
+            try testing.expectEqualStrings("frame widget state", self.label);
+            if (ctx.phase != .at_target) return;
+            switch (event) {
+                .mouse => |mouse| {
+                    self.observed.mouse_events += 1;
+                    self.observed.local = .{ .row = @intCast(mouse.row), .col = @intCast(mouse.col) };
+                },
+                .key_press => self.observed.key_events += 1,
+                else => {},
+            }
+        }
+    };
+    const Root = struct {
+        observed: *Observed,
+
+        fn widget(self: *@This()) Widget {
+            return .{ .userdata = self, .drawFn = draw };
+        }
+
+        fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) Allocator.Error!vxfw.Surface {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            const child = try ctx.arena.create(Child);
+            child.* = .{ .observed = self.observed, .label = try ctx.arena.dupe(u8, "frame widget state") };
+            const children = try ctx.arena.alloc(vxfw.SubSurface, 1);
+            children[0] = .{
+                .origin = .{ .row = 1, .col = 2 },
+                .surface = try child.widget().draw(ctx.withConstraints(.{}, .{ .width = 2, .height = 1 })),
+            };
+            return vxfw.Surface.initWithChildren(ctx.cell_arena, self.widget(), ctx.max.size(), children);
+        }
+    };
+    var env = try testing.environ.createMap(testing.allocator);
+    defer env.deinit();
+    var tty_buffer: [128]u8 = undefined;
+    var app = try App.init(testing.io, testing.allocator, &env, &tty_buffer);
+    defer app.deinit();
+    try app.vx.resize(testing.allocator, app.tty.writer(), .{ .cols = 5, .rows = 3, .x_pixel = 50, .y_pixel = 30 });
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    var cell_arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer cell_arena.deinit();
+    var observed: Observed = .{};
+    var root: Root = .{ .observed = &observed };
+    var ctx: vxfw.EventContext = .{
+        .io = testing.io,
+        .alloc = testing.allocator,
+        .phase = .capturing,
+        .cmds = .empty,
+        .consume_event = false,
+        .redraw = false,
+        .quit = false,
+    };
+    defer ctx.cmds.deinit(testing.allocator);
+
+    for (0..2) |frame| {
+        // No cell allocations from the previous frame may survive until layout.
+        try testing.expectEqual(@as(usize, 0), cell_arena.queryCapacity());
+        _ = arena.reset(.free_all);
+        const surface = try app.doLayout(root.widget(), &arena, &cell_arena);
+        try testing.expect(cell_arena.queryCapacity() > 0);
+        var mouse = MouseHandler.init(root.widget());
+        defer mouse.deinit(testing.allocator);
+        mouse.last_frame = surface;
+        var focus = FocusHandler.init(testing.allocator, root.widget());
+        defer focus.deinit(testing.allocator);
+        focus.focused_widget = surface.children[0].surface.widget;
+        try focus.update(testing.allocator, surface);
+
+        // This is the same render path used by App.run, not a manual reset.
+        try app.render(surface, focus.focused_widget, &cell_arena);
+        try testing.expectEqual(@as(usize, 0), cell_arena.queryCapacity());
+        try testing.expect(arena.queryCapacity() > 0);
+        try testing.expectEqualStrings("f", app.vx.screen.readCell(2, 1).?.char.grapheme);
+        try mouse.handleMouse(&app, &ctx, .{ .row = 1, .col = 3, .button = .none, .mods = .{}, .type = .motion });
+        try testing.expectEqual(frame + 1, observed.mouse_events);
+        try testing.expectEqual(vxfw.Point{ .row = 0, .col = 1 }, observed.local);
+        try focus.handleEvent(&ctx, .{ .key_press = .{ .codepoint = 'x' } });
+        try testing.expectEqual(frame + 1, observed.key_events);
+    }
+}
+
 test {
     std.testing.refAllDecls(@This());
+}
+
+test "SUI-128 OSC 5522 transport dispatches copied frames and reports only to the App root" {
+    const testing = std.testing;
+    const Observe = struct {
+        capability: ?bool = null,
+        frames: usize = 0,
+
+        fn root(raw: *anyopaque, ctx: *vxfw.EventContext, event: vxfw.Event) !void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            try testing.expectEqual(vxfw.EventContext.Phase.at_target, ctx.phase);
+            switch (event) {
+                .clipboard_protocol => |supported| self.capability = supported,
+                .osc_5522 => |payload| {
+                    const expected = [_][]const u8{ "first", "second" };
+                    try testing.expectEqualStrings(expected[self.frames], payload);
+                    self.frames += 1;
+                },
+                else => return error.UnexpectedEvent,
+            }
+        }
+
+        fn child(_: *anyopaque, _: *vxfw.EventContext, _: vxfw.Event) !void {
+            return error.UnexpectedChildEvent;
+        }
+
+        fn draw(_: *anyopaque, _: vxfw.DrawContext) Allocator.Error!vxfw.Surface {
+            unreachable;
+        }
+    };
+    var observed: Observe = .{};
+    const root: Widget = .{ .userdata = &observed, .eventHandler = Observe.root, .drawFn = Observe.draw };
+    var child_data: u8 = 0;
+    const child: Widget = .{ .userdata = &child_data, .eventHandler = Observe.child, .drawFn = Observe.draw };
+    var mouse = MouseHandler.init(root);
+    defer mouse.deinit(testing.allocator);
+    var focus = FocusHandler.init(testing.allocator, root);
+    defer focus.deinit(testing.allocator);
+    focus.focused_widget = child;
+    try focus.path_to_focused.appendSlice(testing.allocator, &.{ root, child });
+    var ctx: vxfw.EventContext = .{ .io = testing.io, .alloc = testing.allocator, .cmds = .empty };
+    defer ctx.cmds.deinit(testing.allocator);
+
+    var app: App = .{ .io = testing.io, .allocator = testing.allocator, .tty = undefined, .vx = undefined, .timers = .empty, .wants_focus = null };
+    var loop: EventLoop = .init(testing.io, &app.tty, &app.vx);
+    var osc: vaxis.Parser.Osc5522 = .{};
+    var parser: vaxis.Parser = .{ .osc_5522 = &osc };
+    var cache: vaxis.GraphemeCache = .{};
+    for ([_][]const u8{ "\x1b[?5522;2$y", "\x1b]5522;first\x07", "\x1b]5522;second\x07" }) |input| {
+        const event = (try parser.parse(input, null)).event.?;
+        try vaxis.loop.handleEventGeneric(&loop, &app.vx, &cache, vxfw.Event, event, testing.allocator);
+    }
+    try app.dispatchEvents(&loop, &ctx, &mouse, &focus);
+    try testing.expectEqual(@as(?bool, true), observed.capability);
+    try testing.expectEqual(2, observed.frames);
 }

@@ -175,6 +175,7 @@ const State = enum {
 // a buffer to temporarily store text in. We need this to encode
 // text-as-codepoints
 buf: [128]u8 = undefined,
+osc_5522: ?*Osc5522 = null,
 
 /// Share Vaxis.cursor_position_requests when using a custom event loop. It is
 /// needed both for cursor position reports and for the explicit width and
@@ -190,9 +191,135 @@ cursor_position_requests: ?*CursorPositionRequests = null,
 pub fn parse(self: *Parser, input: []const u8, paste_allocator: ?std.mem.Allocator) !Result {
     std.debug.assert(input.len > 0);
 
+    if (self.osc_5522) |osc| {
+        if (osc.inProgress()) {
+            if (osc.draining) {
+                const paste_start = "\x1b[200~";
+                const paste_end = "\x1b[201~";
+                if (input.len < paste_start.len and
+                    (std.mem.startsWith(u8, paste_start, input) or std.mem.startsWith(u8, paste_end, input)))
+                    return .{ .event = null, .n = 0 };
+                if (std.mem.startsWith(u8, input, paste_start)) {
+                    osc.quarantined_paste = true;
+                    return .{ .event = null, .n = paste_start.len };
+                }
+                if (std.mem.startsWith(u8, input, paste_end)) {
+                    osc.quarantined_paste = false;
+                    if (osc.terminated) osc.reset();
+                    return .{ .event = null, .n = paste_end.len };
+                }
+                if (input.len == 1 and input[0] == 0x1b)
+                    return .{ .event = null, .n = 0 };
+                // Clipboard metadata and base64 payload do not contain C0
+                // controls. Preserve terminal key bindings encoded as them,
+                // reserving BEL and ESC for OSC framing.
+                var route_key = input[0] == 0x7f or (input[0] < 0x20 and input[0] != 0x07 and input[0] != 0x1b);
+                if (input.len >= 2 and input[0] == 0x1b and input[1] != '\\') {
+                    const introducer = input[1];
+                    // Control strings are not keys. Their bytes remain part of
+                    // the discarded frame; ESC backslash always ends it.
+                    route_key = (introducer == 0x1b or
+                        (introducer >= 0x20 and introducer != 0x7f)) and
+                        introducer != 'P' and introducer != 'X' and introducer != ']' and
+                        introducer != '^' and introducer != '_';
+                    if (introducer == 0x1b and input.len == 2)
+                        return .{ .event = null, .n = 0 };
+                    const inner: usize = if (introducer == 0x1b and input.len > 2 and
+                        (input[2] == '[' or input[2] == 'O')) 1 else 0;
+                    if (route_key and input[inner + 1] == '[') {
+                        // Bound incomplete CSI buffering and avoid swallowing an
+                        // OSC terminator as part of a malformed CSI sequence.
+                        for (input[inner + 2 ..], inner + 2..) |byte, i| {
+                            if (i - inner >= 128 or byte < 0x20 or byte > 0x7e)
+                                return .{ .event = null, .n = 1 };
+                            if (byte >= 0x40) {
+                                switch (byte) {
+                                    'u', '~', 'A', 'B', 'C', 'D', 'E', 'F', 'H', 'I', 'O', 'P', 'Q', 'R', 'S' => {},
+                                    else => return .{ .event = null, .n = i + 1 },
+                                }
+                                break;
+                            }
+                        }
+                    }
+                    if (route_key and input[inner + 1] == 'O' and input.len > inner + 2 and
+                        input[inner + 2] < 0x20)
+                        return .{ .event = null, .n = 1 };
+                }
+                if (route_key) {
+                    const result = try self.parseNormal(input, paste_allocator);
+                    if (result.event) |event| switch (event) {
+                        .paste_start, .paste_end => return .{ .event = null, .n = result.n },
+                        .key_press, .key_release => |key| {
+                            if (osc.quarantined_paste) {
+                                const safe = recoveryKey(key) orelse return .{ .event = null, .n = result.n };
+                                const recovered: Event = if (event == .key_press)
+                                    .{ .key_press = safe }
+                                else
+                                    .{ .key_release = safe };
+                                return .{ .event = recovered, .n = result.n };
+                            }
+                        },
+                        else => if (osc.quarantined_paste) return .{ .event = null, .n = result.n },
+                    };
+                    return result;
+                }
+            }
+            return osc.read(input);
+        }
+        // An interrupted 5522 prefix has not opened a frame. Preserve a
+        // following control key instead of waiting indefinitely for OSC ST.
+        for (input[0..@min(input.len, Osc5522.prefix.len)], 0..) |byte, i| {
+            if (i >= 2 and byte < 0x20 and byte != 0x07 and byte != 0x1b and
+                std.mem.startsWith(u8, Osc5522.prefix, input[0..i]))
+                return .{ .event = null, .n = i };
+        }
+        if (std.mem.startsWith(u8, input, Osc5522.prefix)) {
+            osc.len = 0;
+            var result = osc.read(input[Osc5522.prefix.len..]);
+            result.n += Osc5522.prefix.len;
+            return result;
+        }
+    }
+
+    return self.parseNormal(input, paste_allocator);
+}
+
+fn recoveryKey(key: Key) ?Key {
+    const navigation = switch (key.codepoint) {
+        Key.escape, Key.left, Key.right, Key.up, Key.down, Key.page_up, Key.page_down, Key.home, Key.end, Key.f1...Key.f35 => true,
+        else => false,
+    };
+    const control = key.mods.ctrl and switch (key.codepoint) {
+        'a', 'c', 'e', 'u', 'w' => true,
+        else => false,
+    };
+    const word = key.mods.alt and (key.codepoint == 'b' or key.codepoint == 'f');
+    if (!navigation and !control and !word) return null;
+    var safe = key;
+    safe.text = null;
+    return safe;
+}
+
+fn parseNormal(self: *Parser, input: []const u8, paste_allocator: ?std.mem.Allocator) !Result {
     // We gate this for len > 1 so we can detect singular escape key presses
     if (input[0] == 0x1b and input.len > 1) {
         switch (input[1]) {
+            0x1B => if (input.len > 2 and (input[2] == '[' or input[2] == 'O')) {
+                // ESC before a CSI or SS3 sequence is its alt prefix (rxvt
+                // sends Alt-Left as ESC ESC [ D). A sequence that is not a
+                // key keeps its meaning.
+                var inner = try self.parseNormal(input[1..], paste_allocator);
+                if (inner.n == 0) return inner;
+                inner.n += 1;
+                if (inner.event) |*event| switch (event.*) {
+                    .key_press, .key_release => |*key| key.mods.alt = true,
+                    else => {},
+                };
+                return inner;
+            } else return .{
+                .event = .{ .key_press = .{ .codepoint = Key.escape, .mods = .{ .alt = true } } },
+                .n = 2,
+            },
             0x4F => return parseSs3(input),
             0x50 => return parseDcs(input), // DCS
             0x58 => return skipUntilST(input), // SOS
@@ -200,6 +327,24 @@ pub fn parse(self: *Parser, input: []const u8, paste_allocator: ?std.mem.Allocat
             0x5D => return parseOsc(input, paste_allocator),
             0x5E => return skipUntilST(input), // PM
             0x5F => return parseApc(input),
+            // Alt with a multi-byte character is the whole character, once
+            // it has all arrived, not its lead byte.
+            0x80...0xFF => switch (utf8Start(input[1..])) {
+                .whole => |len| return .{
+                    .event = .{ .key_press = .{
+                        .codepoint = std.unicode.utf8Decode(input[1..][0..len]) catch unreachable,
+                        .mods = .{ .alt = true },
+                    } },
+                    .n = 1 + len,
+                },
+                .partial => return .{ .event = null, .n = 0 },
+                // A malformed one is Alt with a replacement character, as
+                // in ground state; the byte that broke it is read on its own.
+                .malformed => |len| return .{
+                    .event = .{ .key_press = .{ .codepoint = 0xFFFD, .mods = .{ .alt = true } } },
+                    .n = 1 + len,
+                },
+            },
             else => {
                 // Anything else is an "alt + <char>" keypress
                 const key: Key = .{
@@ -213,6 +358,46 @@ pub fn parse(self: *Parser, input: []const u8, paste_allocator: ?std.mem.Allocat
             },
         }
     } else return parseGround(input);
+}
+
+/// How the UTF-8 character at the start of the input reads.
+const Utf8Start = union(enum) {
+    /// A whole character of this many bytes.
+    whole: usize,
+    /// The valid start of a character the input ends inside: the rest is
+    /// still arriving.
+    partial,
+    /// A malformed character of this many bytes, Unicode's maximal subpart:
+    /// the lead byte and the bytes after it that could still continue it. The
+    /// byte that broke the character, such as Enter, is not part of it.
+    malformed: usize,
+};
+
+fn utf8Start(input: []const u8) Utf8Start {
+    const lead = input[0];
+    const len: usize = switch (lead) {
+        0x00...0x7F => return .{ .whole = 1 },
+        0xC2...0xDF => 2,
+        0xE0...0xEF => 3,
+        0xF0...0xF4 => 4,
+        // A continuation byte, an overlong two-byte lead (C0, C1), or a lead
+        // past U+10FFFF.
+        else => return .{ .malformed = 1 },
+    };
+    for (1..len) |i| {
+        if (i == input.len) return .partial;
+        // The second byte's range depends on the lead: no overlong forms,
+        // surrogates or scalars past U+10FFFF.
+        const low: u8, const high: u8 = if (i > 1) .{ 0x80, 0xBF } else switch (lead) {
+            0xE0 => .{ 0xA0, 0xBF },
+            0xED => .{ 0x80, 0x9F },
+            0xF0 => .{ 0x90, 0xBF },
+            0xF4 => .{ 0x80, 0x8F },
+            else => .{ 0x80, 0xBF },
+        };
+        if (input[i] < low or input[i] > high) return .{ .malformed = i };
+    }
+    return .{ .whole = len };
 }
 
 /// Parse ground state
@@ -243,6 +428,15 @@ inline fn parseGround(input: []const u8) !Result {
         },
         0x7F => .{ .codepoint = Key.backspace },
         else => blk: {
+            switch (utf8Start(input)) {
+                .whole => {},
+                // Wait for the rest rather than emit a part of a character.
+                .partial => return .{ .event = null, .n = 0 },
+                .malformed => |len| {
+                    n = len;
+                    break :blk .{ .codepoint = 0xFFFD, .text = input[0..n] };
+                },
+            }
             var iter = uucode.utf8.Iterator.init(input);
             // return null if we don't have a valid codepoint
             const first_cp = iter.next() orelse return error.InvalidUTF8;
@@ -382,6 +576,81 @@ fn frameString(input: []const u8, start: usize, allow_bel: bool) ?Framed {
     }
     return null;
 }
+
+pub const Osc5522 = struct {
+    const prefix = "\x1b]5522;";
+    const max_bytes = 8192;
+    const overflow = max_bytes + 1;
+
+    len: ?usize = null,
+    draining: bool = false,
+    quarantined_paste: bool = false,
+    terminated: bool = false,
+    bytes: [max_bytes]u8 = undefined,
+
+    fn reset(self: *Osc5522) void {
+        self.len = null;
+        self.draining = false;
+        self.quarantined_paste = false;
+        self.terminated = false;
+    }
+
+    pub fn inProgress(self: *const Osc5522) bool {
+        return self.len != null;
+    }
+
+    fn read(self: *Osc5522, input: []const u8) Result {
+        const framed = frameString(input, 0, true);
+        // Leave a trailing ESC for the next read so a split ST and a new
+        // sequence can both be recognized by the normal parser.
+        var end = if (framed) |frame| frame.body_end else input.len - @intFromBool(input.len > 0 and input[input.len - 1] == 0x1b);
+        var interrupted_by_control = false;
+        for (input[0..end], 0..) |byte, i| {
+            if (byte == 0x7f or (byte < 0x20 and byte != 0x07 and byte != 0x1b)) {
+                end = i;
+                interrupted_by_control = true;
+                break;
+            }
+        }
+        if (!self.draining) {
+            const start = self.len.?;
+            const len = @min(start + end, overflow);
+            if (len <= max_bytes) @memcpy(self.bytes[start..len], input[0..end]);
+            self.len = len;
+        }
+        if (interrupted_by_control) {
+            if (!self.draining) {
+                self.draining = true;
+                return .{ .event = .osc_5522_invalid, .n = end };
+            }
+            return .{ .event = null, .n = end };
+        }
+
+        if (framed) |frame| {
+            if (frame.terminated) {
+                const len = self.len.?;
+                const event: ?Event = if (self.draining)
+                    null
+                else if (len <= max_bytes)
+                    .{ .osc_5522 = self.bytes[0..len] }
+                else
+                    .osc_5522_invalid;
+                if (self.draining and self.quarantined_paste) {
+                    self.terminated = true;
+                } else self.reset();
+                return .{ .event = event, .n = frame.consumed };
+            }
+            if (!self.draining) {
+                self.draining = true;
+                return .{ .event = .osc_5522_invalid, .n = frame.consumed };
+            }
+            // Key escapes are handled by parse; discard other escape introducers
+            // while retaining the drain so an unrecognized escape cannot stall it.
+            return .{ .event = null, .n = if (frame.consumed == 0) 1 else frame.consumed };
+        }
+        return .{ .event = null, .n = end };
+    }
+};
 
 /// Parse a DCS (Device Control String). Terminals send the replies we actually
 /// want here: XTVERSION is `ESC P > | <identity> ST`. Anything else is consumed
@@ -599,7 +868,6 @@ inline fn parseCsi(input: []const u8, text_buf: []u8, cursor_position_requests: 
             // skip the first field
             _ = field_iter.next(); //
 
-            var is_release: bool = false;
             var key: Key = .{
                 .codepoint = switch (final) {
                     'A' => Key.up,
@@ -617,32 +885,7 @@ inline fn parseCsi(input: []const u8, text_buf: []u8, cursor_position_requests: 
                 },
             };
 
-            field2: {
-                // modifier_mask:event_type
-                const field_buf = field_iter.next() orelse break :field2;
-                var param_iter = std.mem.splitScalar(u8, field_buf, ':');
-                const modifier_buf = param_iter.next() orelse unreachable;
-                const modifier_mask = parseParam(u8, modifier_buf, 1) orelse return null_event;
-                key.mods = @bitCast(modifier_mask -| 1);
-
-                if (param_iter.next()) |event_type_buf| {
-                    is_release = std.mem.eql(u8, event_type_buf, "3");
-                }
-            }
-
-            field3: {
-                // text_as_codepoint[:text_as_codepoint]
-                const field_buf = field_iter.next() orelse break :field3;
-                var param_iter = std.mem.splitScalar(u8, field_buf, ':');
-                var total: usize = 0;
-                while (param_iter.next()) |cp_buf| {
-                    const cp = parseParam(u21, cp_buf, null) orelse return null_event;
-                    const len = std.unicode.utf8CodepointSequenceLength(cp) catch return null_event;
-                    if (total + len > text_buf.len) return null_event;
-                    total += std.unicode.utf8Encode(cp, text_buf[total..]) catch return null_event;
-                }
-                key.text = text_buf[0..total];
-            }
+            const is_release = parseKeyFields(&field_iter, &key, text_buf) orelse return null_event;
 
             const event: Event = if (is_release) .{ .key_release = key } else .{ .key_press = key };
             return .{
@@ -690,6 +933,7 @@ inline fn parseCsi(input: []const u8, text_buf: []u8, cursor_position_requests: 
                     21 => Key.f10,
                     23 => Key.f11,
                     24 => Key.f12,
+                    27 => return parseModifiedKey(&field_iter, sequence.len),
                     200 => return .{ .event = .paste_start, .n = sequence.len },
                     201 => return .{ .event = .paste_end, .n = sequence.len },
                     57427 => Key.kp_begin,
@@ -697,33 +941,7 @@ inline fn parseCsi(input: []const u8, text_buf: []u8, cursor_position_requests: 
                 },
             };
 
-            var is_release: bool = false;
-            field2: {
-                // modifier_mask:event_type
-                const field_buf = field_iter.next() orelse break :field2;
-                var param_iter = std.mem.splitScalar(u8, field_buf, ':');
-                const modifier_buf = param_iter.next() orelse unreachable;
-                const modifier_mask = parseParam(u8, modifier_buf, 1) orelse return null_event;
-                key.mods = @bitCast(modifier_mask -| 1);
-
-                if (param_iter.next()) |event_type_buf| {
-                    is_release = std.mem.eql(u8, event_type_buf, "3");
-                }
-            }
-
-            field3: {
-                // text_as_codepoint[:text_as_codepoint]
-                const field_buf = field_iter.next() orelse break :field3;
-                var param_iter = std.mem.splitScalar(u8, field_buf, ':');
-                var total: usize = 0;
-                while (param_iter.next()) |cp_buf| {
-                    const cp = parseParam(u21, cp_buf, null) orelse return null_event;
-                    const len = std.unicode.utf8CodepointSequenceLength(cp) catch return null_event;
-                    if (total + len > text_buf.len) return null_event;
-                    total += std.unicode.utf8Encode(cp, text_buf[total..]) catch return null_event;
-                }
-                key.text = text_buf[0..total];
-            }
+            const is_release = parseKeyFields(&field_iter, &key, text_buf) orelse return null_event;
 
             const event: Event = if (is_release) .{ .key_release = key } else .{ .key_press = key };
             return .{
@@ -822,44 +1040,17 @@ inline fn parseCsi(input: []const u8, text_buf: []u8, cursor_position_requests: 
                 const field_buf = field_iter.next() orelse unreachable; // There will always be at least one field
                 var param_iter = std.mem.splitScalar(u8, field_buf, ':');
                 const codepoint_buf = param_iter.next() orelse unreachable;
-                key.codepoint = parseParam(u21, codepoint_buf, null) orelse return null_event;
+                key.codepoint = parseScalar(codepoint_buf) orelse return null_event;
 
                 if (param_iter.next()) |shifted_cp_buf| {
-                    key.shifted_codepoint = parseParam(u21, shifted_cp_buf, null);
+                    key.shifted_codepoint = parseScalar(shifted_cp_buf);
                 }
                 if (param_iter.next()) |base_layout_buf| {
-                    key.base_layout_codepoint = parseParam(u21, base_layout_buf, null);
+                    key.base_layout_codepoint = parseScalar(base_layout_buf);
                 }
             }
 
-            var is_release: bool = false;
-
-            field2: {
-                // modifier_mask:event_type
-                const field_buf = field_iter.next() orelse break :field2;
-                var param_iter = std.mem.splitScalar(u8, field_buf, ':');
-                const modifier_buf = param_iter.next() orelse unreachable;
-                const modifier_mask = parseParam(u8, modifier_buf, 1) orelse return null_event;
-                key.mods = @bitCast(modifier_mask -| 1);
-
-                if (param_iter.next()) |event_type_buf| {
-                    is_release = std.mem.eql(u8, event_type_buf, "3");
-                }
-            }
-
-            field3: {
-                // text_as_codepoint[:text_as_codepoint]
-                const field_buf = field_iter.next() orelse break :field3;
-                var param_iter = std.mem.splitScalar(u8, field_buf, ':');
-                var total: usize = 0;
-                while (param_iter.next()) |cp_buf| {
-                    const cp = parseParam(u21, cp_buf, null) orelse return null_event;
-                    const len = std.unicode.utf8CodepointSequenceLength(cp) catch return null_event;
-                    if (total + len > text_buf.len) return null_event;
-                    total += std.unicode.utf8Encode(cp, text_buf[total..]) catch return null_event;
-                }
-                key.text = text_buf[0..total];
-            }
+            const is_release = parseKeyFields(&field_iter, &key, text_buf) orelse return null_event;
 
             {
                 // We check if we have *only* shift, no text, and a printable character. This can
@@ -892,10 +1083,17 @@ inline fn parseCsi(input: []const u8, text_buf: []u8, cursor_position_requests: 
         },
         'y' => {
             // DECRPM (CSI ? Ps ; Pm $ y)
-            const delim_idx = std.mem.indexOfScalarPos(u8, input, 3, ';') orelse return null_event;
-            const ps = std.fmt.parseUnsigned(u16, input[3..delim_idx], 10) catch return null_event;
-            const pm = std.fmt.parseUnsigned(u8, input[delim_idx + 1 .. sequence.len - 2], 10) catch return null_event;
+            if (sequence.len < "\x1b[?0;0$y".len or sequence[2] != '?' or sequence[sequence.len - 2] != '$') return null_event;
+            const params = sequence[3 .. sequence.len - 2];
+            const delim_idx = std.mem.indexOfScalar(u8, params, ';') orelse return null_event;
+            const ps = std.fmt.parseUnsigned(u16, params[0..delim_idx], 10) catch return null_event;
+            const pm = std.fmt.parseUnsigned(u8, params[delim_idx + 1 ..], 10) catch return null_event;
             switch (ps) {
+                5522 => switch (pm) {
+                    0, 4 => return .{ .event = .{ .clipboard_protocol = false }, .n = sequence.len },
+                    1...3 => return .{ .event = .{ .clipboard_protocol = true }, .n = sequence.len },
+                    else => return null_event,
+                },
                 // Mouse Pixel reporting
                 1016 => switch (pm) {
                     0, 4 => return null_event,
@@ -935,6 +1133,63 @@ inline fn parseParam(comptime T: type, buf: []const u8, default: ?T) ?T {
     return std.fmt.parseInt(T, buf, 10) catch return null;
 }
 
+/// Reads the modifier_mask:event_type and text_as_codepoint[:text_as_codepoint]
+/// fields that follow a key's number into `key`, as the CSI u, CSI ~ and CSI 1
+/// letter keys share them. Returns whether the event is a release, or null
+/// when a field cannot be parsed.
+fn parseKeyFields(fields: *std.mem.SplitIterator(u8, .scalar), key: *Key, text_buf: []u8) ?bool {
+    var is_release = false;
+    if (fields.next()) |field_buf| {
+        var param_iter = std.mem.splitScalar(u8, field_buf, ':');
+        const modifier_buf = param_iter.next() orelse unreachable;
+        const modifier_mask = parseParam(u8, modifier_buf, 1) orelse return null;
+        key.mods = @bitCast(modifier_mask -| 1);
+        if (param_iter.next()) |event_type_buf| {
+            is_release = std.mem.eql(u8, event_type_buf, "3");
+        }
+    }
+    if (fields.next()) |field_buf| {
+        var param_iter = std.mem.splitScalar(u8, field_buf, ':');
+        var total: usize = 0;
+        while (param_iter.next()) |cp_buf| {
+            const cp = parseParam(u21, cp_buf, null) orelse return null;
+            const len = std.unicode.utf8CodepointSequenceLength(cp) catch return null;
+            if (total + len > text_buf.len) return null;
+            total += std.unicode.utf8Encode(cp, text_buf[total..]) catch return null;
+        }
+        key.text = text_buf[0..total];
+    }
+    return is_release;
+}
+
+/// A decimal Unicode scalar value: no surrogate, nothing past U+10FFFF.
+fn parseScalar(buf: []const u8) ?u21 {
+    const cp = parseParam(u21, buf, null) orelse return null;
+    return if (std.unicode.utf8ValidCodepoint(cp)) cp else null;
+}
+
+/// xterm modifyOtherKeys, CSI 27 ; modifier ; code ~, which tmux (extended
+/// keys in its default xterm format), xterm and Ghostty's legacy tables send.
+/// The modifier is 1 + (Shift 1 | Alt 2 | Ctrl 4 | Super 8), the low bits of
+/// Kitty's mask, and the code is the key's codepoint. It is a press with no
+/// associated text. A malformed sequence is ignored, as other unknown keys.
+fn parseModifiedKey(fields: *std.mem.SplitIterator(u8, .scalar), n: usize) Result {
+    const null_event: Result = .{ .event = null, .n = n };
+    const modifier_buf = fields.next() orelse return null_event;
+    const code_buf = fields.next() orelse return null_event;
+    if (fields.next() != null) return null_event;
+    const modifier = parseParam(u8, modifier_buf, null) orelse return null_event;
+    if (modifier < 1 or modifier > 16) return null_event;
+    const code = parseScalar(code_buf) orelse return null_event;
+    return .{
+        .event = .{ .key_press = .{
+            .codepoint = code,
+            .mods = @bitCast(@as(u8, modifier - 1)),
+        } },
+        .n = n,
+    };
+}
+
 /// Parse a mouse event
 inline fn parseMouse(input: []const u8, full_input: []const u8) Result {
     const null_event: Result = .{ .event = null, .n = input.len };
@@ -943,7 +1198,9 @@ inline fn parseMouse(input: []const u8, full_input: []const u8) Result {
     var px: i16 = undefined;
     var py: i16 = undefined;
     var xterm: bool = undefined;
-    if (input.len == 3 and (input[2] == 'M') and full_input.len >= 6) {
+    if (input.len == 3 and input[2] == 'M') {
+        // An X10 report's three bytes follow the sequence; wait for them.
+        if (full_input.len < 6) return .{ .event = null, .n = 0 };
         xterm = true;
         button_mask = full_input[3] - 32;
         px = full_input[4] - 32;
@@ -1078,6 +1335,29 @@ test "parse: xterm alt+a" {
     try testing.expectEqual(expected_event, result.event);
 }
 
+test "parse: alt with a multi-byte character" {
+    const alloc = testing.allocator_instance.allocator();
+    var parser: Parser = .{};
+    // Option as Meta: ESC, then the whole character, not its lead byte.
+    const result = try parser.parse("\x1b\xc3\xa9", alloc);
+    const expected_key: Key = .{ .codepoint = 0xe9, .mods = .{ .alt = true } };
+    try testing.expectEqual(3, result.n);
+    try testing.expectEqual(@as(?Event, .{ .key_press = expected_key }), result.event);
+    // The rest of the character has not arrived yet: wait for it.
+    const partial = try parser.parse("\x1b\xc3", alloc);
+    try testing.expectEqual(0, partial.n);
+    try testing.expectEqual(@as(?Event, null), partial.event);
+    // A byte that cannot start a character is Alt with a replacement.
+    const replacement: ?Event = .{ .key_press = .{ .codepoint = 0xFFFD, .mods = .{ .alt = true } } };
+    const invalid = try parser.parse("\x1b\xa9", alloc);
+    try testing.expectEqual(2, invalid.n);
+    try testing.expectEqual(replacement, invalid.event);
+    // So is a broken character; the byte that broke it is read on its own.
+    const broken = try parser.parse("\x1b\xc3\r", alloc);
+    try testing.expectEqual(2, broken.n);
+    try testing.expectEqual(replacement, broken.event);
+}
+
 test "parse: xterm key up" {
     const alloc = testing.allocator_instance.allocator();
     {
@@ -1105,6 +1385,41 @@ test "parse: xterm key up" {
     }
 }
 
+test "parse: xterm modifyOtherKeys" {
+    var parser: Parser = .{};
+    // Shift-Enter and Ctrl-Alt-c, as tmux and xterm send them.
+    const shift_enter = try parser.parse("\x1b[27;2;13~", null);
+    try testing.expectEqual(10, shift_enter.n);
+    try testing.expectEqual(@as(?Event, .{ .key_press = .{ .codepoint = Key.enter, .mods = .{ .shift = true } } }), shift_enter.event);
+    const ctrl_alt_c = try parser.parse("\x1b[27;7;99~", null);
+    try testing.expectEqual(@as(?Event, .{ .key_press = .{ .codepoint = 'c', .mods = .{ .alt = true, .ctrl = true } } }), ctrl_alt_c.event);
+    const super_tab = try parser.parse("\x1b[27;9;9~", null);
+    try testing.expectEqual(@as(?Event, .{ .key_press = .{ .codepoint = Key.tab, .mods = .{ .super = true } } }), super_tab.event);
+    // CSI 27 ~ alone and malformed fields are consumed as unknown, never a key.
+    for ([_][]const u8{
+        "\x1b[27~",        "\x1b[27;0;13~",    "\x1b[27;17;13~",
+        "\x1b[27;1~",      "\x1b[27;1;55296~", "\x1b[27;1;1114112~",
+        "\x1b[27;1;13;1~", "\x1b[27;;13~",     "\x1b[27;2;~",
+    }) |bytes| {
+        const result = try parser.parse(bytes, null);
+        try testing.expectEqual(@as(?Event, null), result.event);
+        try testing.expectEqual(bytes.len, result.n);
+    }
+}
+
+test "parse: kitty key codepoints must be Unicode scalars" {
+    var parser: Parser = .{};
+    // A surrogate or a value past U+10FFFF is no key: consume it as unknown.
+    for ([_][]const u8{ "\x1b[55296u", "\x1b[1114112u", "\x1b[57343;2u" }) |bytes| {
+        const result = try parser.parse(bytes, null);
+        try testing.expectEqual(@as(?Event, null), result.event);
+        try testing.expectEqual(bytes.len, result.n);
+    }
+    // Shifted and base layout codepoints that are not scalars are absent.
+    const result = try parser.parse("\x1b[97:55296:1114112u", null);
+    try testing.expectEqual(@as(?Event, .{ .key_press = .{ .codepoint = 'a' } }), result.event);
+}
+
 test "parse: xterm shift+up" {
     const alloc = testing.allocator_instance.allocator();
     const input = "\x1b[1;2A";
@@ -1115,6 +1430,30 @@ test "parse: xterm shift+up" {
 
     try testing.expectEqual(6, result.n);
     try testing.expectEqual(expected_event, result.event);
+}
+
+test "parse: escape before a sequence is its alt prefix" {
+    const alloc = testing.allocator_instance.allocator();
+    var parser: Parser = .{};
+    // rxvt sends Alt-Left as ESC, then the Left sequence.
+    const left = try parser.parse("\x1b\x1b[Db", alloc);
+    try testing.expectEqual(4, left.n);
+    try testing.expectEqual(@as(?Event, .{ .key_press = .{ .codepoint = Key.left, .mods = .{ .alt = true } } }), left.event);
+    const ss3 = try parser.parse("\x1b\x1bOA", alloc);
+    try testing.expectEqual(4, ss3.n);
+    try testing.expectEqual(@as(?Event, .{ .key_press = .{ .codepoint = Key.up, .mods = .{ .alt = true } } }), ss3.event);
+    // A sequence that is not a key keeps its meaning.
+    const paste = try parser.parse("\x1b\x1b[200~b", alloc);
+    try testing.expectEqual(7, paste.n);
+    try testing.expectEqual(@as(?Event, .paste_start), paste.event);
+    // The rest of the sequence has not arrived yet: wait for it.
+    const partial = try parser.parse("\x1b\x1b[", alloc);
+    try testing.expectEqual(0, partial.n);
+    try testing.expectEqual(@as(?Event, null), partial.event);
+    // ESC ESC alone is still Alt-Escape.
+    const alt_escape = try parser.parse("\x1b\x1b", alloc);
+    try testing.expectEqual(2, alt_escape.n);
+    try testing.expectEqual(@as(?Event, .{ .key_press = .{ .codepoint = Key.escape, .mods = .{ .alt = true } } }), alt_escape.event);
 }
 
 test "parse: xterm shift+tab" {
@@ -1308,6 +1647,61 @@ test "parse: single codepoint with more in buffer" {
 
     try testing.expectEqual(4, result.n);
     try testing.expectEqualDeep(expected_event, result.event);
+}
+
+test "parse: a malformed character covers only its maximal subpart" {
+    const alloc = testing.allocator_instance.allocator();
+    var parser: Parser = .{};
+    // A lead byte whose character the next byte breaks is one replacement
+    // key; the byte that broke it, here Enter, is read on its own.
+    const broken = try parser.parse("\xc3\r", alloc);
+    try testing.expectEqual(1, broken.n);
+    try testing.expectEqual(0xFFFD, broken.event.?.key_press.codepoint);
+    try testing.expectEqualStrings("\xc3", broken.event.?.key_press.text.?);
+    const enter = try parser.parse("\r", alloc);
+    try testing.expectEqual(@as(?Event, .{ .key_press = .{ .codepoint = Key.enter } }), enter.event);
+    // The valid prefix of a three-byte character stays in the replacement.
+    const prefix = try parser.parse("\xe2\x82(", alloc);
+    try testing.expectEqual(2, prefix.n);
+    // A second byte outside its lead's range ends the subpart at the lead.
+    const surrogate = try parser.parse("\xed\xa0\x80", alloc);
+    try testing.expectEqual(1, surrogate.n);
+}
+
+test "parse: a character split across reads waits for the rest" {
+    const alloc = testing.allocator_instance.allocator();
+    var parser: Parser = .{};
+    // A valid prefix at the end of the input is a character still arriving,
+    // never a key: emitting it would cut the character in two.
+    for ([_][]const u8{ "\xe4", "\xe4\xb8", "\xf0\x9f", "\xf0\x9f\x98" }) |prefix| {
+        const waiting = try parser.parse(prefix, alloc);
+        try testing.expectEqual(0, waiting.n);
+        try testing.expectEqual(@as(?Event, null), waiting.event);
+    }
+    const whole = try parser.parse("\xe4\xb8\xadZ", alloc);
+    try testing.expectEqual(3, whole.n);
+    try testing.expectEqual(0x4E2D, whole.event.?.key_press.codepoint);
+    try testing.expectEqualStrings("\xe4\xb8\xad", whole.event.?.key_press.text.?);
+}
+
+test "utf8Start: whole exactly when the standard library decodes the character" {
+    // Every lead and second byte, with valid continuation bytes after them.
+    for (0..256) |lead| for (0..256) |second| {
+        const bytes = [4]u8{ @intCast(lead), @intCast(second), 0x80, 0x80 };
+        const len = std.unicode.utf8ByteSequenceLength(bytes[0]) catch 1;
+        const valid = std.unicode.utf8ValidateSlice(bytes[0..len]);
+        switch (utf8Start(&bytes)) {
+            .whole => |n| {
+                try testing.expect(valid);
+                try testing.expectEqual(len, n);
+            },
+            .malformed => |n| {
+                try testing.expect(!valid);
+                try testing.expectEqual(1, n);
+            },
+            .partial => return error.TestUnexpectedResult,
+        }
+    };
 }
 
 test "parse: multiple codepoint grapheme" {
@@ -1805,6 +2199,20 @@ test "parse(csi): xterm mouse" {
     try testing.expectEqual(expected.event, result.event);
 }
 
+test "parse: an X10 mouse report waits for its three bytes" {
+    const alloc = testing.allocator_instance.allocator();
+    var parser: Parser = .{};
+    // Its button and position bytes have not all arrived: none is text.
+    for ([_][]const u8{ "\x1b[M", "\x1b[M ", "\x1b[M i" }) |partial| {
+        const result = try parser.parse(partial, alloc);
+        try testing.expectEqual(0, result.n);
+        try testing.expectEqual(@as(?Event, null), result.event);
+    }
+    const whole = try parser.parse("\x1b[M isZ", alloc);
+    try testing.expectEqual(6, whole.n);
+    try testing.expect(whole.event.? == .mouse);
+}
+
 test "parse: disambiguate shift + space" {
     const alloc = testing.allocator_instance.allocator();
     const input = "\x1b[32;2u";
@@ -2072,4 +2480,390 @@ test "parse: unterminated dcs does not swallow the next sequence" {
     try testing.expectEqual(@as(?Event, null), result.event);
     const next = try parser.parse(input[8..], null);
     try testing.expectEqual(@as(?Event, .cap_kitty_keyboard), next.event);
+}
+
+test "SUI-127 OSC 5522 transport accepts bounded frames and resumes ordinary input" {
+    var osc: Osc5522 = .{};
+    var parser: Parser = .{ .osc_5522 = &osc };
+
+    const metadata = "status=DATA:type=read;";
+    var payload: [8193]u8 = @splat('A');
+    @memcpy(payload[0..metadata.len], metadata);
+    for ([_]usize{ 0, metadata.len + 5464, 8192, 8193 }) |length| {
+        const data = payload[0..length];
+        try testing.expectEqual(Osc5522.prefix.len, (try parser.parse(Osc5522.prefix, null)).n);
+        var offset: usize = 0;
+        while (offset < length) {
+            const chunk = data[offset..@min(offset + 1024, length)];
+            const part = try parser.parse(chunk, null);
+            try testing.expectEqual(chunk.len, part.n);
+            try testing.expectEqual(null, part.event);
+            offset += chunk.len;
+        }
+        try testing.expectEqual(0, (try parser.parse("\x1b", null)).n);
+        const frame = try parser.parse("\x1b\\q", null);
+        try testing.expectEqual(2, frame.n);
+        if (length <= 8192) {
+            try testing.expectEqualStrings(data, frame.event.?.osc_5522);
+        } else {
+            try testing.expectEqual(@as(?Event, .osc_5522_invalid), frame.event);
+        }
+        try testing.expectEqual('q', (try parser.parse("q", null)).event.?.key_press.codepoint);
+    }
+
+    try testing.expectEqualStrings("literal;payload", (try parser.parse("\x1b]5522;literal;payload\x07", null)).event.?.osc_5522);
+    _ = try parser.parse("\x1b]5522;incomplete", null);
+    const aborted = try parser.parse("\x1b[A", null);
+    try testing.expectEqual(@as(?Event, .osc_5522_invalid), aborted.event);
+    try testing.expectEqual(0, aborted.n);
+    try testing.expectEqual(Key.up, (try parser.parse("\x1b[A", null)).event.?.key_press.codepoint);
+    try testing.expectEqual(1, (try parser.parse("\x07", null)).n);
+    try testing.expectEqual(0, (try parser.parse("\x1b]552", null)).n);
+    try testing.expectEqual(0, (try parser.parse("\x1b]52;c;SGVs", null)).n);
+    const legacy = (try parser.parse("\x1b]52;c;SGVsbG8=\x07", testing.allocator)).event.?.paste;
+    defer testing.allocator.free(legacy);
+    try testing.expectEqualStrings("Hello", legacy);
+
+    for ([_][]const u8{ "\x1b[?5522;0$y", "\x1b[?5522;1$y", "\x1b[?5522;2$y", "\x1b[?5522;3$y", "\x1b[?5522;4$y" }, 0..) |input, status| {
+        try testing.expectEqual(status >= 1 and status <= 3, (try parser.parse(input, null)).event.?.clipboard_protocol);
+    }
+    for ([_][]const u8{ "\x1b[?5522;5$y", "\x1b[>5522;2$y", "\x1b[?5522;2 y", "\x1b[?5522;y;text" }) |input| {
+        try testing.expectEqual(null, (try parser.parse(input, null)).event);
+    }
+}
+
+test "OSC 5522 interruption drains delayed tail and routes kitty keys" {
+    var osc: Osc5522 = .{};
+    var parser: Parser = .{ .osc_5522 = &osc };
+    const first = "\x1b]5522;status=DATA:type=read;SGVs";
+    try testing.expectEqual(first.len, (try parser.parse(first, null)).n);
+    const invalid = try parser.parse("\x1b[27u", null);
+    try testing.expectEqual(@as(?Event, .osc_5522_invalid), invalid.event);
+    try testing.expectEqual(0, invalid.n);
+    try testing.expect(osc.inProgress());
+    try testing.expectEqual(0, (try parser.parse("\x1b[27", null)).n);
+    const escape = try parser.parse("\x1b[27u", null);
+    try testing.expectEqual(Key.escape, escape.event.?.key_press.codepoint);
+    try testing.expectEqual(5, escape.n);
+    const tail = try parser.parse("bG8=", null);
+    try testing.expectEqual(4, tail.n);
+    try testing.expectEqual(@as(?Event, null), tail.event);
+    const enter = try parser.parse("\x1b[13u", null);
+    try testing.expectEqual(Key.enter, enter.event.?.key_press.codepoint);
+    try testing.expectEqual(0, (try parser.parse("\x1b", null)).n);
+    const end = try parser.parse("\x1b\\x", null);
+    try testing.expectEqual(2, end.n);
+    try testing.expectEqual(@as(?Event, null), end.event);
+    try testing.expect(!osc.inProgress());
+    try testing.expectEqual('x', (try parser.parse("x", null)).event.?.key_press.codepoint);
+}
+
+test "OSC 5522 interrupted bracketed paste cannot release a delayed tail" {
+    var osc: Osc5522 = .{};
+    var parser: Parser = .{ .osc_5522 = &osc };
+    _ = try parser.parse("\x1b]5522;status=DATA;SGVs", null);
+    const start = "\x1b[200~";
+    const invalid = try parser.parse(start, null);
+    try testing.expectEqual(@as(?Event, .osc_5522_invalid), invalid.event);
+    try testing.expectEqual(0, invalid.n);
+    const paste_start = try parser.parse(start, null);
+    try testing.expectEqual(@as(?Event, null), paste_start.event);
+    try testing.expectEqual(start.len, paste_start.n);
+    const tail = try parser.parse("bG8=", null);
+    try testing.expectEqual(@as(?Event, null), tail.event);
+    try testing.expectEqual(4, tail.n);
+    const finish = "\x1b[201~";
+    const paste_end = try parser.parse(finish, null);
+    try testing.expectEqual(@as(?Event, null), paste_end.event);
+    try testing.expectEqual(finish.len, paste_end.n);
+    try testing.expectEqual(0, (try parser.parse("\x1b", null)).n);
+    const terminator = try parser.parse("\x1b\\z", null);
+    try testing.expectEqual(@as(?Event, null), terminator.event);
+    try testing.expectEqual(2, terminator.n);
+    try testing.expect(!osc.inProgress());
+    try testing.expectEqual('z', (try parser.parse("z", null)).event.?.key_press.codepoint);
+}
+
+test "OSC 5522 valid fragmented frame and interrupted overflow" {
+    var osc: Osc5522 = .{};
+    var parser: Parser = .{ .osc_5522 = &osc };
+    _ = try parser.parse("\x1b]5522;abc", null);
+    _ = try parser.parse("def", null);
+    try testing.expectEqual(0, (try parser.parse("\x1b", null)).n);
+    const valid = try parser.parse("\x1b\\", null);
+    try testing.expectEqualStrings("abcdef", valid.event.?.osc_5522);
+    _ = try parser.parse("\x1b]5522;", null);
+    const large: [9000]u8 = @splat('A');
+    try testing.expectEqual(large.len, (try parser.parse(&large, null)).n);
+    try testing.expectEqual(@as(?Event, .osc_5522_invalid), (try parser.parse("\x1b[13u", null)).event);
+    try testing.expectEqual(Key.enter, (try parser.parse("\x1b[13u", null)).event.?.key_press.codepoint);
+    try testing.expectEqual(@as(?Event, null), (try parser.parse("tail\x07", null)).event);
+    try testing.expect(!osc.inProgress());
+}
+
+test "OSC 5522 drain does not swallow terminator in malformed CSI" {
+    var osc: Osc5522 = .{};
+    var parser: Parser = .{ .osc_5522 = &osc };
+    _ = try parser.parse("\x1b]5522;x", null);
+    _ = try parser.parse("\x1b[27u", null);
+    _ = try parser.parse("\x1b[27u", null);
+    const malformed = "\x1b[12\x07q";
+    const discarded_escape = try parser.parse(malformed, null);
+    try testing.expectEqual(1, discarded_escape.n);
+    const end = try parser.parse(malformed[discarded_escape.n..], null);
+    try testing.expectEqual(4, end.n);
+    try testing.expect(!osc.inProgress());
+}
+
+test "OSC 5522 drain routes split option word keys" {
+    for ([_]u8{ 'b', 'f' }) |letter| {
+        var osc: Osc5522 = .{};
+        var parser: Parser = .{ .osc_5522 = &osc };
+        _ = try parser.parse("\x1b]5522;status=DATA;SGVs", null);
+        try testing.expectEqual(0, (try parser.parse("\x1b", null)).n);
+        const key_input = [_]u8{ 0x1b, letter };
+        const invalid = try parser.parse(&key_input, null);
+        try testing.expectEqual(@as(?Event, .osc_5522_invalid), invalid.event);
+        try testing.expectEqual(0, invalid.n);
+        try testing.expectEqual(0, (try parser.parse("\x1b", null)).n);
+        const key = try parser.parse(&key_input, null);
+        try testing.expectEqual(2, key.n);
+        try testing.expectEqual(@as(u21, letter), key.event.?.key_press.codepoint);
+        try testing.expect(key.event.?.key_press.mods.alt);
+        const tail = try parser.parse("bG8=\x1b\\z", null);
+        try testing.expectEqual(6, tail.n);
+        try testing.expectEqual(@as(?Event, null), tail.event);
+        try testing.expect(!osc.inProgress());
+        try testing.expectEqual('z', (try parser.parse("z", null)).event.?.key_press.codepoint);
+    }
+}
+
+test "OSC 5522 drain routes SS3 and alt CSI keys" {
+    var osc: Osc5522 = .{};
+    var parser: Parser = .{ .osc_5522 = &osc };
+    _ = try parser.parse("\x1b]5522;partial", null);
+    _ = try parser.parse("\x1bOA", null);
+    const up = try parser.parse("\x1bOA", null);
+    try testing.expectEqual(Key.up, up.event.?.key_press.codepoint);
+    try testing.expectEqual(0, (try parser.parse("\x1b\x1b", null)).n);
+    const alt_left = try parser.parse("\x1b\x1b[D", null);
+    try testing.expectEqual(Key.left, alt_left.event.?.key_press.codepoint);
+    try testing.expect(alt_left.event.?.key_press.mods.alt);
+    try testing.expectEqual(1, (try parser.parse("\x07", null)).n);
+}
+
+test "OSC 5522 drain routes raw control keys between discarded payload chunks" {
+    var osc: Osc5522 = .{};
+    var parser: Parser = .{ .osc_5522 = &osc };
+    _ = try parser.parse("\x1b]5522;partial", null);
+    try testing.expectEqual(@as(?Event, .osc_5522_invalid), (try parser.parse("\x1b[27u", null)).event);
+    _ = try parser.parse("\x1b[27u", null);
+
+    const input = "SGVs\x01QQ\x05more\x17Qg\x15tail\x07z";
+    var offset: usize = 0;
+    for ([_]u8{ 'a', 'e', 'w', 'u' }) |letter| {
+        const discarded = try parser.parse(input[offset..], null);
+        try testing.expectEqual(@as(?Event, null), discarded.event);
+        offset += discarded.n;
+        const key = try parser.parse(input[offset..], null);
+        try testing.expectEqual(@as(usize, 1), key.n);
+        try testing.expectEqual(@as(u21, letter), key.event.?.key_press.codepoint);
+        try testing.expect(key.event.?.key_press.mods.ctrl);
+        offset += key.n;
+    }
+    const tail = try parser.parse(input[offset..], null);
+    try testing.expectEqual(5, tail.n);
+    try testing.expectEqual(@as(?Event, null), tail.event);
+    try testing.expect(!osc.inProgress());
+    offset += tail.n;
+    try testing.expectEqual('z', (try parser.parse(input[offset..], null)).event.?.key_press.codepoint);
+}
+
+test "OSC 5522 first interruption by control key preserves the key and drains tail" {
+    for ([_]u8{ 0x01, 0x05, 0x17, 0x15 }) |control| {
+        var osc: Osc5522 = .{};
+        var parser: Parser = .{ .osc_5522 = &osc };
+        _ = try parser.parse("\x1b]5522;status=DATA;SGVs", null);
+        const input = [_]u8{ control, 'b', 'G', '8', '=', 0x07, 'z' };
+        const invalid = try parser.parse(&input, null);
+        try testing.expectEqual(@as(?Event, .osc_5522_invalid), invalid.event);
+        try testing.expectEqual(0, invalid.n);
+        try testing.expect(osc.inProgress());
+        const key = try parser.parse(&input, null);
+        try testing.expectEqual(1, key.n);
+        try testing.expectEqual(@as(u21, control + 0x60), key.event.?.key_press.codepoint);
+        try testing.expect(key.event.?.key_press.mods.ctrl);
+        const tail = try parser.parse(input[1..], null);
+        try testing.expectEqual(5, tail.n);
+        try testing.expectEqual(@as(?Event, null), tail.event);
+        try testing.expect(!osc.inProgress());
+        try testing.expectEqual('z', (try parser.parse(input[6..], null)).event.?.key_press.codepoint);
+    }
+}
+
+test "OSC 5522 control interruption after buffered data consumes only frame prefix" {
+    var osc: Osc5522 = .{};
+    var parser: Parser = .{ .osc_5522 = &osc };
+    const input = "\x1b]5522;SGVs\x01bG8=\x1b\\z";
+    const invalid = try parser.parse(input, null);
+    try testing.expectEqual(@as(?Event, .osc_5522_invalid), invalid.event);
+    try testing.expectEqual("\x1b]5522;SGVs".len, invalid.n);
+    const key = try parser.parse(input[invalid.n..], null);
+    try testing.expectEqual(@as(u21, 'a'), key.event.?.key_press.codepoint);
+    try testing.expect(key.event.?.key_press.mods.ctrl);
+    const tail = try parser.parse(input[invalid.n + key.n ..], null);
+    try testing.expectEqual(6, tail.n);
+    try testing.expectEqual(@as(?Event, null), tail.event);
+    try testing.expect(!osc.inProgress());
+}
+
+test "OSC 5522 preserves backspace and treats BEL as terminator" {
+    var osc: Osc5522 = .{};
+    var parser: Parser = .{ .osc_5522 = &osc };
+    _ = try parser.parse("\x1b]5522;partial", null);
+    const input = "tail\x7fmore\x07z";
+    const invalid = try parser.parse(input, null);
+    try testing.expectEqual(@as(?Event, .osc_5522_invalid), invalid.event);
+    try testing.expectEqual(@as(usize, 4), invalid.n);
+    const key = try parser.parse(input[4..], null);
+    try testing.expectEqual(Key.backspace, key.event.?.key_press.codepoint);
+    try testing.expectEqual(@as(usize, 1), key.n);
+    const tail = try parser.parse(input[5..], null);
+    try testing.expectEqual(@as(usize, 5), tail.n);
+    try testing.expectEqual(@as(?Event, null), tail.event);
+    try testing.expect(!osc.inProgress());
+    try testing.expectEqual('z', (try parser.parse(input[10..], null)).event.?.key_press.codepoint);
+}
+
+test "OSC 5522 incomplete prefix releases control keys" {
+    for (2..Osc5522.prefix.len) |length| {
+        var osc: Osc5522 = .{};
+        var parser: Parser = .{ .osc_5522 = &osc };
+        var input: [Osc5522.prefix.len + 1]u8 = undefined;
+        @memcpy(input[0..length], Osc5522.prefix[0..length]);
+        input[length] = 0x03;
+        const skipped = try parser.parse(input[0 .. length + 1], null);
+        try testing.expectEqual(length, skipped.n);
+        try testing.expectEqual(@as(?Event, null), skipped.event);
+        const key = try parser.parse(input[length .. length + 1], null);
+        try testing.expectEqual(@as(u21, 'c'), key.event.?.key_press.codepoint);
+        try testing.expect(key.event.?.key_press.mods.ctrl);
+        try testing.expect(!osc.inProgress());
+    }
+}
+
+test "OSC 5522 reader preserves ordinary bracketed paste outside a frame" {
+    var osc: Osc5522 = .{};
+    var parser: Parser = .{ .osc_5522 = &osc };
+    try testing.expectEqual(@as(?Event, .paste_start), (try parser.parse("\x1b[200~", null)).event);
+    const text = try parser.parse("hello", null);
+    try testing.expectEqual(@as(u21, 'h'), text.event.?.key_press.codepoint);
+    try testing.expectEqual(@as(?Event, .paste_end), (try parser.parse("\x1b[201~", null)).event);
+    try testing.expect(!osc.inProgress());
+}
+
+test "OSC 5522 quarantined paste suppresses encoded text and keeps recovery keys" {
+    var osc: Osc5522 = .{};
+    var parser: Parser = .{ .osc_5522 = &osc };
+    _ = try parser.parse("\x1b]5522;partial", null);
+    try testing.expectEqual(@as(?Event, .osc_5522_invalid), (try parser.parse("\x1b[200~", null)).event);
+    try testing.expectEqual(@as(?Event, null), (try parser.parse("\x1b[200~", null)).event);
+    const text = try parser.parse("\x1b[120;1;120u", null);
+    try testing.expectEqual(@as(?Event, null), text.event);
+    try testing.expectEqual("\x1b[120;1;120u".len, text.n);
+    const escape = try parser.parse("\x1b[27u", null);
+    try testing.expectEqual(Key.escape, escape.event.?.key_press.codepoint);
+    const option = try parser.parse("\x1bb", null);
+    try testing.expect(option.event.?.key_press.mods.alt);
+    try testing.expectEqual(@as(u21, 'b'), option.event.?.key_press.codepoint);
+    const function = try parser.parse("\x1bOP", null);
+    try testing.expectEqual(Key.f1, function.event.?.key_press.codepoint);
+    const interrupt = try parser.parse("\x03", null);
+    try testing.expect(interrupt.event.?.key_press.mods.ctrl);
+    try testing.expectEqual(@as(u21, 'c'), interrupt.event.?.key_press.codepoint);
+    try testing.expectEqual(@as(?Event, null), (try parser.parse("\x1b[201~", null)).event);
+    try testing.expectEqual(@as(?Event, null), (try parser.parse("bG8=\x1b\\", null)).event);
+    try testing.expect(!osc.inProgress());
+}
+
+test "OSC 5522 terminator inside quarantined paste waits for paste end" {
+    var osc: Osc5522 = .{};
+    var parser: Parser = .{ .osc_5522 = &osc };
+    _ = try parser.parse("\x1b]5522;partial", null);
+    _ = try parser.parse("\x1b[200~", null);
+    _ = try parser.parse("\x1b[200~", null);
+    try testing.expectEqual(@as(?Event, null), (try parser.parse("\x1b\\", null)).event);
+    try testing.expect(osc.inProgress());
+    try testing.expectEqual(@as(?Event, null), (try parser.parse("tail", null)).event);
+    try testing.expectEqual(@as(?Event, null), (try parser.parse("\x1b[201~", null)).event);
+    try testing.expect(!osc.inProgress());
+    try testing.expectEqual('z', (try parser.parse("z", null)).event.?.key_press.codepoint);
+}
+
+test "OSC 5522 paste quarantine sanitizes recovery keys and rejects editing bytes" {
+    var osc: Osc5522 = .{};
+    var parser: Parser = .{ .osc_5522 = &osc };
+    _ = try parser.parse("\x1b]5522;partial", null);
+    _ = try parser.parse("\x1b[200~", null);
+    _ = try parser.parse("\x1b[200~", null);
+    for ([_][]const u8{ "\r", "\n", "\t", "\x7f", "\x1b[I", "\x1b[120;3;120u", "\x1b[120;5;120u" }) |input| {
+        const rejected = try parser.parse(input, null);
+        try testing.expectEqual(input.len, rejected.n);
+        try testing.expectEqual(@as(?Event, null), rejected.event);
+    }
+    for ([_]struct { input: []const u8, code: u21 }{
+        .{ .input = "\x1b[27;1;120u", .code = Key.escape },
+        .{ .input = "\x1b[57352;1;120u", .code = Key.up },
+    }) |case| {
+        const recovered = try parser.parse(case.input, null);
+        try testing.expectEqual(case.code, recovered.event.?.key_press.codepoint);
+        try testing.expectEqual(@as(?[]const u8, null), recovered.event.?.key_press.text);
+    }
+    try testing.expectEqual(@as(?Event, null), (try parser.parse("\x1b[201~", null)).event);
+    try testing.expectEqual(@as(?Event, null), (try parser.parse("\x1b\\", null)).event);
+    try testing.expect(!osc.inProgress());
+}
+
+test "OSC 5522 quarantine requires exact paste markers" {
+    const start = "\x1b[200~";
+    const finish = "\x1b[201~";
+    for (1..start.len) |split| {
+        var osc: Osc5522 = .{};
+        var parser: Parser = .{ .osc_5522 = &osc };
+        _ = try parser.parse("\x1b]5522;partial", null);
+        _ = try parser.parse(start, null);
+        try testing.expectEqual(0, (try parser.parse(start[0..split], null)).n);
+        try testing.expectEqual(start.len, (try parser.parse(start, null)).n);
+        _ = try parser.parse("\x1b\\", null);
+        try testing.expect(osc.inProgress());
+        for ([_][]const u8{ "\x1b[201;99~", "\x1b\x1b[201~" }) |fake| {
+            const result = try parser.parse(fake, null);
+            try testing.expectEqual(fake.len, result.n);
+            try testing.expectEqual(@as(?Event, null), result.event);
+            try testing.expect(osc.inProgress());
+        }
+        const text = try parser.parse("tail", null);
+        try testing.expectEqual(4, text.n);
+        try testing.expectEqual(@as(?Event, null), text.event);
+        try testing.expectEqual(0, (try parser.parse(finish[0..split], null)).n);
+        try testing.expectEqual(finish.len, (try parser.parse(finish, null)).n);
+        try testing.expect(!osc.inProgress());
+    }
+}
+
+test "OSC 5522 quarantine rejects malformed and mouse CSI" {
+    var osc: Osc5522 = .{};
+    var parser: Parser = .{ .osc_5522 = &osc };
+    _ = try parser.parse("\x1b]5522;partial", null);
+    _ = try parser.parse("\x1b[200~", null);
+    _ = try parser.parse("\x1b[200~", null);
+    for ([_][]const u8{ "\x1b[c", "\x1b[M" }) |bad| {
+        const result = try parser.parse(bad, null);
+        try testing.expectEqual(bad.len, result.n);
+        try testing.expectEqual(@as(?Event, null), result.event);
+        try testing.expect(osc.inProgress());
+    }
+    try testing.expectEqual(@as(?Event, null), (try parser.parse("\x1b[201~", null)).event);
+    try testing.expectEqual(@as(?Event, null), (try parser.parse("\x1b\\", null)).event);
+    try testing.expect(!osc.inProgress());
 }

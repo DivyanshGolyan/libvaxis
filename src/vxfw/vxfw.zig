@@ -25,6 +25,7 @@ pub const SizedBox = @import("SizedBox.zig");
 pub const SplitView = @import("SplitView.zig");
 pub const Spinner = @import("Spinner.zig");
 pub const Text = @import("Text.zig");
+pub const TextArea = @import("TextArea.zig");
 pub const TextField = @import("TextField.zig");
 
 pub const CommandList = std.ArrayList(Command);
@@ -43,6 +44,9 @@ pub const Event = union(enum) {
     paste_start, // bracketed paste start
     paste_end, // bracketed paste end
     paste: []const u8, // osc 52 paste, caller must free
+    clipboard_protocol: bool, // DEC private mode 5522 support
+    osc_5522: []const u8, // raw payload after "5522;", borrowed through event dispatch
+    osc_5522_invalid,
     color_report: vaxis.Color.Report, // osc 4, 10, 11, 12 response
     color_scheme: vaxis.Color.Scheme, // light / dark OS theme changes
     winsize: vaxis.Winsize, // the window size has changed. This event is always sent when the loop is started
@@ -73,6 +77,24 @@ pub const Tick = struct {
     }
 };
 
+pub const ClipboardOutput = struct {
+    pub const max_bytes = 512;
+
+    storage: [max_bytes]u8 = undefined,
+    len: u16,
+
+    pub fn init(payload: []const u8) ClipboardOutput {
+        std.debug.assert(payload.len <= max_bytes);
+        var output: ClipboardOutput = .{ .len = @intCast(payload.len) };
+        @memcpy(output.storage[0..output.len], payload);
+        return output;
+    }
+
+    pub fn bytes(self: *const ClipboardOutput) []const u8 {
+        return self.storage[0..self.len];
+    }
+};
+
 pub const Command = union(enum) {
     /// Callback the event with a tick event at the specified deadlline
     tick: Tick,
@@ -84,6 +106,11 @@ pub const Command = union(enum) {
     /// Try to copy the provided text to the host clipboard. Uses OSC 52. Silently fails if terminal
     /// doesn't support OSC 52
     copy_to_clipboard: []const u8,
+
+    /// Enable or disable DEC private mode 5522 for this App run.
+    clipboard_mode: bool,
+    /// Write and flush framed clipboard protocol bytes.
+    clipboard_output: ClipboardOutput,
 
     /// Set the title of the terminal
     set_title: []const u8,
@@ -190,9 +217,13 @@ pub const EventContext = struct {
 };
 
 pub const DrawContext = struct {
-    // Allocator backed by an arena. Widgets do not need to free their own resources, they will be
-    // freed after rendering
+    /// Frame arena for widget state, text, children and other metadata. It stays
+    /// alive until the next frame so mouse and focus dispatch can use the tree.
     arena: std.mem.Allocator,
+    /// Arena for surface cell buffers only. App frees it immediately after
+    /// rendering the frame: a Surface.buffer is invalid after rendering. Do
+    /// not allocate widget state or data referenced by cells here.
+    cell_arena: std.mem.Allocator,
     // Constraints
     min: Size,
     max: MaxSize,
@@ -221,6 +252,7 @@ pub const DrawContext = struct {
     pub fn withConstraints(self: DrawContext, min: Size, max: MaxSize) DrawContext {
         return .{
             .arena = self.arena,
+            .cell_arena = self.cell_arena,
             .min = min,
             .max = max,
             .cell_size = self.cell_size,
@@ -344,7 +376,10 @@ pub const Surface = struct {
     /// Cursor state
     cursor: ?CursorState = null,
 
-    /// Contents of this surface. Must be len == 0 or  len == size.width * size.height
+    /// Contents of this surface. Must be len == 0 or len == size.width * size.height.
+    /// Invalid after the frame is rendered. App releases buffers allocated with
+    /// DrawContext.cell_arena then; sizes, children, origins and widgets remain
+    /// available for event dispatch until the next frame.
     buffer: []vaxis.Cell,
 
     children: []SubSurface,
@@ -358,7 +393,9 @@ pub const Surface = struct {
         };
     }
 
-    /// Creates a slice of vaxis.Cell's equal to size.width * size.height
+    /// Creates a slice of vaxis.Cell's equal to size.width * size.height.
+    /// Pass DrawContext.cell_arena for early release after rendering. Passing
+    /// the general frame arena still works, but retains cells until next frame.
     pub fn createBuffer(allocator: Allocator, size: Size) Allocator.Error![]vaxis.Cell {
         const buffer = try allocator.alloc(vaxis.Cell, size.width * size.height);
         @memset(buffer, .{ .default = true });
@@ -431,15 +468,16 @@ pub const Surface = struct {
         }
     }
 
-    /// Copies all cells from Surface to Window
-    pub fn render(self: Surface, win: vaxis.Window, focused: Widget) void {
+    /// Copies all cells from Surface to Window, including image placements.
+    /// Source placements need only remain valid until this call returns.
+    pub fn render(self: Surface, win: vaxis.Window, focused: Widget) Allocator.Error!void {
         // render self first
         if (self.buffer.len > 0) {
             assert(self.buffer.len == self.size.width * self.size.height);
             for (self.buffer, 0..) |cell, i| {
                 const row = i / self.size.width;
                 const col = i % self.size.width;
-                win.writeCell(@intCast(col), @intCast(row), cell);
+                try win.writeCellOwned(@intCast(col), @intCast(row), cell);
             }
         }
 
@@ -461,7 +499,7 @@ pub const Surface = struct {
                 .width = @intCast(child.surface.size.width),
                 .height = @intCast(child.surface.size.height),
             });
-            child.surface.render(child_win, focused);
+            try child.surface.render(child_win, focused);
         }
     }
 
@@ -586,4 +624,25 @@ test "All widgets have a doctest and refAllDecls test" {
             return error.TestExpectedRefAllDecls;
         }
     }
+}
+
+test "DrawContext preserves the separate cell allocator with constraints" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    var cells: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer cells.deinit();
+    const ctx: DrawContext = .{
+        .arena = arena.allocator(),
+        .cell_arena = cells.allocator(),
+        .min = .{},
+        .max = .{ .width = 2, .height = 1 },
+        .cell_size = .{ .width = 10, .height = 20 },
+    };
+    const child = ctx.withConstraints(.{}, .{ .width = 1, .height = 1 });
+    try std.testing.expectEqual(ctx.cell_arena.ptr, child.cell_arena.ptr);
+    try std.testing.expectEqual(ctx.cell_arena.vtable, child.cell_arena.vtable);
+    const text: Text = .{ .text = "x" };
+    _ = try text.widget().draw(child);
+    try std.testing.expect(cells.queryCapacity() > 0);
+    try std.testing.expectEqual(@as(usize, 0), arena.queryCapacity());
 }
