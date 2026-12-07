@@ -737,12 +737,6 @@ fn cellsOf(method: vaxis.gwidth.Method, bytes: []const u8) usize {
     return if (std.mem.eql(u8, bytes, "\t")) 1 else vaxis.gwidth.gwidth(bytes, method);
 }
 
-/// The frame's width method, which DrawContext keeps private. Its fitting
-/// iterator reports the same method.
-fn frameMethod(ctx: vxfw.DrawContext) vaxis.gwidth.Method {
-    return ctx.fittingIterator("", 0).method;
-}
-
 const Pieces = struct {
     bytes: []const u8,
     method: vaxis.gwidth.Method,
@@ -753,7 +747,7 @@ const Pieces = struct {
         const g = self.iterator.?.next() orelse return null;
         const bytes = g.bytes(self.bytes);
         const kind = if (std.mem.eql(u8, bytes, "\t")) .space else layout.kindOf(bytes);
-        return .{ .len = g.len, .cells = if (kind == .newline) 0 else @intCast(cellsOf(self.method, bytes)), .kind = kind };
+        return .{ .len = g.len, .cells = if (kind == .newline) 0 else @intCast(@min(cellsOf(self.method, bytes), std.math.maxInt(u16))), .kind = kind };
     }
 };
 
@@ -770,7 +764,7 @@ pub fn draw(self: *TextArea, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw
         return vxfw.Surface.init(cells, self.widget(), .{});
     }
     // One width for layout, the caret and the cells.
-    const method = self.width_method orelse frameMethod(ctx);
+    const method = self.width_method orelse ctx.widthMethod();
     const pieces: Pieces = .{ .bytes = self.text(), .method = method };
     const shape = layout.shape(pieces, width, self.cursor, self.anchor);
     const lines = try ctx.arena.alloc(layout.Line, @min(shape.lines, height));
