@@ -228,12 +228,12 @@ pub const DrawContext = struct {
         return vaxis.unicode.graphemeIterator(str);
     }
 
-    /// Iterate one line using the terminal's negotiated cell-width method.
     /// The method `stringWidth` measures with.
     pub fn widthMethod(_: DrawContext) vaxis.gwidth.Method {
         return DrawContext.width_method;
     }
 
+    /// Iterate one line using the terminal's negotiated cell-width method.
     pub fn fittingIterator(_: DrawContext, str: []const u8, limit: usize) vaxis.gwidth.FittingIterator {
         return .init(str, limit, DrawContext.width_method);
     }
