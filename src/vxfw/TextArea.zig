@@ -5,7 +5,8 @@
 //! cross-focus paste routing. Default Enter inserts LF; submit is explicit.
 //! Defaults use exact modifiers: arrows, Home/End, Backspace/Delete, Ctrl-A/E/
 //! B/F/K/U/W/D, Alt-B/F/Backspace, Tab, Enter, Alt/Shift-Enter and Ctrl-J.
-//! Up/Down count graphemes on hard lines, not cells or wrapped screen rows.
+//! Up/Down move one drawn row, keeping the cell column; before any draw they
+//! move by hard lines. Home/End and line deletes act on the drawn row.
 const std = @import("std");
 const vaxis = @import("../main.zig");
 const vxfw = @import("vxfw.zig");
@@ -24,6 +25,9 @@ partial_need: u3 = 0,
 paste_state: ?PasteState = null,
 anchor: usize = 0,
 view: View = .{},
+/// The width and method of the last draw, which motion follows on screen.
+/// Null until a draw; a zero-size draw keeps the last one.
+drawn: ?Drawn = null,
 /// A grapheme boundary at or before the caret, from which a repair after an
 /// insertion segments instead of from byte 0. Edits before it reset it to 0.
 /// Internal: callers never need to set it.
@@ -67,7 +71,8 @@ pub const PasteEvent = struct {
     rolled_back: bool = false,
 };
 /// A handled no-op still consumes its key. handled=false means no neighboring
-/// hard line is available, so a parent may interpret Up/Down. Counts include
+/// row is available (before any draw, no neighboring hard line), so a parent
+/// may interpret Up/Down. Counts include
 /// committed scalar insertions, erases and a paste rollback erase.
 pub const Result = struct {
     handled: bool = true,
@@ -329,7 +334,7 @@ pub fn apply(self: *TextArea, action: Action) Result {
         .delete_previous => self.erase(self.previous(self.cursor), self.cursor, &result),
         .delete_next => self.erase(self.cursor, self.next(self.cursor), &result),
         .delete_to_line_start => self.erase(self.lineStart(), self.cursor, &result),
-        .delete_to_line_end => self.erase(self.cursor, self.lineEnd(), &result),
+        .delete_to_line_end => self.erase(self.cursor, self.lineTextEnd(), &result),
         .delete_word => self.backwardWord(true, &result),
         .delete_word_part => self.backwardWord(false, &result),
         .beginPaste => {
@@ -484,19 +489,90 @@ fn erase(self: *TextArea, from: usize, to: usize, result: *Result) void {
     result.edit_count += 1;
 }
 
-fn lineStart(self: *const TextArea) usize {
+/// The width and method a draw laid rows out with.
+const Drawn = struct { width: u16, method: vaxis.gwidth.Method };
+
+fn hardLineStart(self: *const TextArea) usize {
     return if (std.mem.lastIndexOfScalar(u8, self.buffer[0..self.cursor], '\n')) |i| i + 1 else 0;
 }
 
-fn lineEnd(self: *const TextArea) usize {
+fn hardLineEnd(self: *const TextArea) usize {
     return std.mem.indexOfScalarPos(u8, self.text(), self.cursor, '\n') orelse self.length;
 }
 
+/// The drawn row the caret is on and its neighbours, laid out as the last draw.
+fn drawnRows(self: *const TextArea, drawn: Drawn) layout.Around {
+    return layout.around(Pieces{ .bytes = self.text(), .method = drawn.method }, drawn.width, self.cursor);
+}
+
+/// Where the caret stops at the end of `line`. A row whose next byte starts
+/// the row below, or that is full, stops at its last grapheme: a caret on the
+/// next byte would be drawn on the row below.
+fn rowStop(bytes: []const u8, drawn: Drawn, line: layout.Line, below: ?layout.Line) usize {
+    if (line.end == line.start) return line.start;
+    const wraps = line.cells >= drawn.width or (below != null and below.?.start == line.end);
+    if (!wraps) return line.end;
+    var it = unicode.graphemeIterator(bytes[line.start..line.end]);
+    var last = line.start;
+    while (it.next()) |g| last = line.start + g.start;
+    return last;
+}
+
+/// The byte on `line` that covers cell `column`, or `stop` when the line is
+/// shorter than that column.
+fn columnStop(bytes: []const u8, drawn: Drawn, line: layout.Line, stop: usize, column: u16) usize {
+    var it = unicode.graphemeIterator(bytes[line.start..line.end]);
+    var at = line.start;
+    var cells: usize = 0;
+    while (it.next()) |g| {
+        if (cells > column) break;
+        at = line.start + g.start;
+        cells += cellsOf(drawn.method, g.bytes(bytes[line.start..line.end]));
+    }
+    return if (cells > column) at else stop;
+}
+
+/// Whether the caret is on the first drawn row (the first hard line before
+/// any draw), where Up has no row to move to.
+pub fn onFirstRow(self: *const TextArea) bool {
+    const drawn = self.drawn orelse return self.hardLineStart() == 0;
+    return self.drawnRows(drawn).at == 0;
+}
+
+fn lineStart(self: *const TextArea) usize {
+    const drawn = self.drawn orelse return self.hardLineStart();
+    return self.drawnRows(drawn).current().start;
+}
+
+fn lineEnd(self: *const TextArea) usize {
+    const drawn = self.drawn orelse return self.hardLineEnd();
+    const rows = self.drawnRows(drawn);
+    return rowStop(self.text(), drawn, rows.current(), rows.row(rows.at + 1));
+}
+
+/// Where delete to line end erases to: the caret row's text end, which
+/// hanging spaces past a soft break do not extend.
+fn lineTextEnd(self: *const TextArea) usize {
+    const drawn = self.drawn orelse return self.hardLineEnd();
+    return @max(self.cursor, self.drawnRows(drawn).current().end);
+}
+
 fn vertical(self: *TextArea, down: bool) bool {
+    const drawn = self.drawn orelse return self.hardVertical(down);
+    const rows = self.drawnRows(drawn);
+    if ((down and rows.at + 1 >= rows.count) or (!down and rows.at == 0)) return false;
+    const index = if (down) rows.at + 1 else rows.at - 1;
+    const target = rows.lines[index];
+    const stop = rowStop(self.text(), drawn, target, rows.row(index + 1));
+    self.cursor = columnStop(self.text(), drawn, target, stop, rows.column);
+    return true;
+}
+
+fn hardVertical(self: *TextArea, down: bool) bool {
     const bytes = self.text();
-    const start = self.lineStart();
+    const start = self.hardLineStart();
     const destination = if (down) blk: {
-        const end = self.lineEnd();
+        const end = self.hardLineEnd();
         if (end == bytes.len) return false;
         break :blk end + 1;
     } else if (start > 0)
@@ -663,24 +739,22 @@ fn drawAdapter(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!v
     return self.draw(ctx);
 }
 
-/// A grapheme's cells by the editor's width method, else the frame's.
-fn cellWidth(method: ?vaxis.gwidth.Method, ctx: vxfw.DrawContext, bytes: []const u8) usize {
-    return if (method) |chosen| vaxis.gwidth.gwidth(bytes, chosen) else ctx.stringWidth(bytes);
+/// A grapheme's cells by `method`. A tab draws one cell, as a space.
+fn cellsOf(method: vaxis.gwidth.Method, bytes: []const u8) usize {
+    return if (std.mem.eql(u8, bytes, "\t")) 1 else vaxis.gwidth.gwidth(bytes, method);
 }
 
 const Pieces = struct {
     bytes: []const u8,
-    ctx: vxfw.DrawContext,
-    method: ?vaxis.gwidth.Method,
+    method: vaxis.gwidth.Method,
     iterator: ?unicode.GraphemeIterator = null,
 
     pub fn next(self: *Pieces) ?layout.Piece {
         if (self.iterator == null) self.iterator = unicode.graphemeIterator(self.bytes);
         const g = self.iterator.?.next() orelse return null;
         const bytes = g.bytes(self.bytes);
-        const tab = std.mem.eql(u8, bytes, "\t");
-        const kind = if (tab) .space else layout.kindOf(bytes);
-        return .{ .len = g.len, .cells = if (kind == .newline) 0 else if (tab) 1 else @intCast(@min(cellWidth(self.method, self.ctx, bytes), std.math.maxInt(u16))), .kind = kind };
+        const kind = if (std.mem.eql(u8, bytes, "\t")) .space else layout.kindOf(bytes);
+        return .{ .len = g.len, .cells = if (kind == .newline) 0 else @intCast(@min(cellsOf(self.method, bytes), std.math.maxInt(u16))), .kind = kind };
     }
 };
 
@@ -697,12 +771,14 @@ pub fn draw(self: *TextArea, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw
         return vxfw.Surface.init(cells, self.widget(), .{});
     }
     // One width for layout, the caret and the cells.
-    const pieces: Pieces = .{ .bytes = self.text(), .ctx = ctx, .method = self.width_method };
+    const method = self.width_method orelse ctx.widthMethod();
+    const pieces: Pieces = .{ .bytes = self.text(), .method = method };
     const shape = layout.shape(pieces, width, self.cursor, self.anchor);
     const lines = try ctx.arena.alloc(layout.Line, @min(shape.lines, height));
     const shown = layout.fit(pieces, width, self.cursor, shape, height, lines);
     self.anchor = lines[0].start;
     self.view = .{ .first = shown.first, .total = shape.lines, .visible = shown.rows, .hidden_above = shown.hidden_above, .hidden_below = shown.hidden_below };
+    self.drawn = .{ .width = width, .method = method };
     var surface = try vxfw.Surface.init(cells, self.widget(), .{
         .width = width,
         .height = @min(height, @max(ctx.min.height, shown.rows)),
@@ -714,7 +790,7 @@ pub fn draw(self: *TextArea, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw
         while (it.next()) |g| {
             const bytes = g.bytes(self.buffer[line.start..line.end]);
             const tab = std.mem.eql(u8, bytes, "\t");
-            const w = if (tab) 1 else cellWidth(self.width_method, ctx, bytes);
+            const w = cellsOf(method, bytes);
             if (col + w > width) break;
             if (w != 0) surface.writeCell(@intCast(col), @intCast(row), .{
                 .char = .{ .grapheme = if (tab) " " else bytes, .width = @intCast(w) },

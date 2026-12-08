@@ -217,6 +217,34 @@ fn collect(pieces: anytype, width: u16, value: Shape, cursor: usize, first: usiz
     return collector.filled;
 }
 
+/// The caret's drawn row with the rows above and below it: `lines[0..count]`
+/// are consecutive rows, `at` indexes the caret's row among them, and `column`
+/// is the caret's cell column on that row.
+pub const Around = struct {
+    lines: [3]Line,
+    count: usize,
+    at: usize,
+    column: u16,
+
+    pub fn current(self: Around) Line {
+        return self.lines[self.at];
+    }
+
+    /// The row at `index` among `lines`, or null past the text's ends.
+    pub fn row(self: Around, index: usize) ?Line {
+        return if (index < self.count) self.lines[index] else null;
+    }
+};
+
+/// The rows around the caret at byte `cursor`, laid out at `width` cells.
+pub fn around(pieces: anytype, width: u16, cursor: usize) Around {
+    const value = shape(pieces, width, cursor, cursor);
+    const first = value.caret_line -| 1;
+    var result: Around = .{ .lines = undefined, .count = 0, .at = value.caret_line - first, .column = value.caret_column };
+    result.count = collect(pieces, width, value, cursor, first, &result.lines);
+    return result;
+}
+
 const Bytes = struct {
     bytes: []const u8,
     at: usize = 0,
@@ -421,4 +449,28 @@ test "every cursor of every text lands in the view, on its own bytes, at every w
             try std.testing.expectEqualSlices(Line, whole_storage[shown.first..][0..shown.rows], storage[0..shown.rows]);
         }
     };
+}
+
+test "around holds the caret's row with its neighbours and column" {
+    const text = "abcdefghijklmnopqrstuvwxy";
+    // Rows at width 10 are 0..10, 10..20 and 20..25; byte 15 is column 5 of the middle one.
+    const middle = around(Bytes{ .bytes = text }, 10, 15);
+    try std.testing.expectEqual(@as(usize, 3), middle.count);
+    try std.testing.expectEqual(@as(usize, 1), middle.at);
+    try std.testing.expectEqual(@as(u16, 5), middle.column);
+    try std.testing.expectEqual(@as(usize, 0), middle.row(0).?.start);
+    try std.testing.expectEqual(@as(usize, 20), middle.row(2).?.start);
+    try std.testing.expectEqual(@as(?Line, null), middle.row(3));
+    // The first row has no row above it, and the caret's row is the first one shown.
+    const first = around(Bytes{ .bytes = text }, 10, 0);
+    try std.testing.expectEqual(@as(usize, 0), first.at);
+    try std.testing.expectEqual(@as(u16, 0), first.column);
+    try std.testing.expectEqual(@as(usize, 0), first.current().start);
+    // A caret after a full line sits on its own empty row, the second one.
+    const after = around(Bytes{ .bytes = "abcdef" }, 6, 6);
+    try std.testing.expectEqual(@as(usize, 2), after.count);
+    try std.testing.expectEqual(@as(usize, 1), after.at);
+    try std.testing.expectEqual(@as(usize, 6), after.current().start);
+    try std.testing.expectEqual(@as(usize, 6), after.current().end);
+    try std.testing.expectEqual(@as(u16, 0), after.column);
 }

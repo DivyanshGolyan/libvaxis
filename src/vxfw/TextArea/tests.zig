@@ -22,6 +22,13 @@ fn drawContext(allocator: std.mem.Allocator, width: u16, height: u16) vxfw.DrawC
     return .{ .arena = allocator, .min = .{}, .max = .{ .width = width, .height = height }, .cell_size = .{} };
 }
 
+/// Draw at `width` so Up, Down, Home and End follow the drawn rows.
+fn drawAt(area: *T, width: u16) !void {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    _ = try area.draw(drawContext(arena.allocator(), width, 10));
+}
+
 test "grapheme deletion distinct word operations multiline paste and tabs" {
     var storage: [100]u8 = undefined;
     var area = T.init(&storage);
@@ -306,6 +313,152 @@ test "vertical movement preserves grapheme columns across clipped CRLF lines" {
     try expectText(&area, text, before_second_crlf);
     try testing.expect(area.apply(.down).handled);
     try expectText(&area, text, (first ++ second ++ "\u{301}a").len);
+}
+
+test "vertical movement moves by drawn rows, keeping the cell column" {
+    const text = "abcdefghijklmnopqrstuvwxy";
+    var storage: [32]u8 = undefined;
+    var area = T.init(&storage);
+    _ = area.setText(text, 15);
+    try drawAt(&area, 10);
+    // Rows are 0..10, 10..20 and 20..25; byte 15 is column 5 of the middle row.
+    try testing.expect(area.apply(.up).handled);
+    try expectText(&area, text, 5);
+    try testing.expect(!area.apply(.up).handled);
+    try testing.expect(area.apply(.down).handled);
+    try expectText(&area, text, 15);
+    try testing.expect(area.apply(.down).handled);
+    try expectText(&area, text, 25);
+    try testing.expect(!area.apply(.down).handled);
+    // Column 9 of the middle row has no cell on the short last row: the caret goes to its end.
+    _ = area.setText(text, 19);
+    try drawAt(&area, 10);
+    try testing.expect(area.apply(.down).handled);
+    try expectText(&area, text, 25);
+}
+
+test "line start and end act on the drawn row" {
+    const text = "abcdefghijklmnopqrstuvwxy";
+    var storage: [32]u8 = undefined;
+    var area = T.init(&storage);
+    _ = area.setText(text, 15);
+    try drawAt(&area, 10);
+    _ = area.apply(.line_start);
+    try testing.expectEqual(@as(usize, 10), area.byteOffsetToCursor());
+    // A full soft-wrapped row stops before its last cluster: a caret on the
+    // next byte would be drawn on the row below.
+    _ = area.apply(.line_end);
+    try testing.expectEqual(@as(usize, 19), area.byteOffsetToCursor());
+    _ = area.setText(text, 22);
+    try drawAt(&area, 10);
+    _ = area.apply(.line_start);
+    try testing.expectEqual(@as(usize, 20), area.byteOffsetToCursor());
+    _ = area.apply(.line_end);
+    try testing.expectEqual(@as(usize, 25), area.byteOffsetToCursor());
+}
+
+test "delete to line start and end erase only the drawn row's part" {
+    const text = "abcdefghijklmnopqrstuvwxy";
+    var storage: [32]u8 = undefined;
+    var area = T.init(&storage);
+    _ = area.setText(text, 15);
+    try drawAt(&area, 10);
+    _ = area.apply(.delete_to_line_start);
+    try expectText(&area, "abcdefghijpqrstuvwxy", 10);
+    _ = area.setText(text, 15);
+    try drawAt(&area, 10);
+    _ = area.apply(.delete_to_line_end);
+    try expectText(&area, "abcdefghijklmnouvwxy", 15);
+}
+
+test "a hard newline between wrapped rows ends the drawn row" {
+    const text = "abcdefgh\nij";
+    var storage: [32]u8 = undefined;
+    var area = T.init(&storage);
+    // Rows are "abcde", "fgh" and "ij"; the newline at byte 8 ends "fgh".
+    _ = area.setText(text, 6);
+    try drawAt(&area, 5);
+    try testing.expect(area.apply(.down).handled);
+    try expectText(&area, text, 10);
+    _ = area.setText(text, 6);
+    try drawAt(&area, 5);
+    _ = area.apply(.line_end);
+    try testing.expectEqual(@as(usize, 8), area.byteOffsetToCursor());
+}
+
+test "a wide cluster at the wrap edge keeps the caret column" {
+    const text = "中中中";
+    var storage: [32]u8 = undefined;
+    var area = T.init(&storage);
+    // Rows are "中中" (bytes 0..6) and "中" (bytes 6..9); the caret sits on the second row's column 2.
+    _ = area.setText(text, text.len);
+    try drawAt(&area, 4);
+    try testing.expect(area.apply(.up).handled);
+    try expectText(&area, text, "中".len);
+    try testing.expect(!area.apply(.up).handled);
+    try testing.expect(area.apply(.down).handled);
+    try expectText(&area, text, text.len);
+    _ = area.setText(text, 0);
+    try drawAt(&area, 4);
+    _ = area.apply(.line_end);
+    try testing.expectEqual(@as(usize, "中".len), area.byteOffsetToCursor());
+}
+
+test "a caret on its own row after a full line" {
+    const text = "abcde";
+    var storage: [32]u8 = undefined;
+    var area = T.init(&storage);
+    // The caret after a full row sits on an empty row of its own, below it.
+    _ = area.setText(text, text.len);
+    try drawAt(&area, 5);
+    try testing.expect(area.apply(.up).handled);
+    try expectText(&area, text, 0);
+    try testing.expect(!area.apply(.up).handled);
+    // That empty row is shown only while the caret is on it, so the first row has none below.
+    _ = area.setText(text, 0);
+    try drawAt(&area, 5);
+    try testing.expect(!area.apply(.down).handled);
+    try expectText(&area, text, 0);
+}
+
+test "rows follow edits made after the draw" {
+    const text = "abcdefghijklmnopqrstuvwxy";
+    var storage: [40]u8 = undefined;
+    var area = T.init(&storage);
+    _ = area.setText(text, 15);
+    try drawAt(&area, 10);
+    _ = insert(&area, "XY");
+    try expectText(&area, "abcdefghijklmnoXYpqrstuvwxy", 17);
+    // Row 1 now holds "klmnoXYpqr"; byte 17 is its column 7, the same as byte 7 on row 0.
+    try testing.expect(area.apply(.up).handled);
+    try expectText(&area, "abcdefghijklmnoXYpqrstuvwxy", 7);
+}
+
+test "a zero-size draw keeps the last drawn rows" {
+    const text = "abcdefghijklmnopqrstuvwxy";
+    var storage: [32]u8 = undefined;
+    var area = T.init(&storage);
+    _ = area.setText(text, 15);
+    try drawAt(&area, 10);
+    try drawAt(&area, 0);
+    try testing.expect(area.apply(.up).handled);
+    try expectText(&area, text, 5);
+}
+
+test "without a draw, movement stays on hard lines" {
+    // Passes on the old code too: it guards the no-draw fallback that the drawn-row tests rely on.
+    const text = "abcdefghijklmnopqrstuvwxy\nz";
+    var storage: [32]u8 = undefined;
+    var area = T.init(&storage);
+    _ = area.setText(text, 15);
+    try testing.expect(!area.apply(.up).handled);
+    try testing.expect(area.apply(.down).handled);
+    try expectText(&area, text, text.len);
+    _ = area.setText(text, 15);
+    _ = area.apply(.line_end);
+    try testing.expectEqual(@as(usize, 25), area.byteOffsetToCursor());
+    _ = area.apply(.line_start);
+    try testing.expectEqual(@as(usize, 0), area.byteOffsetToCursor());
 }
 
 test "checked restores and ranges reject interior grapheme offsets atomically" {
@@ -909,4 +1062,21 @@ test "an explicit width method measures wrapping, the caret and cells whatever t
         try testing.expectEqualStrings("b", narrow.readCell(0, 1).char.grapheme);
         try testing.expectEqual(@as(u16, 1), narrow.cursor.?.col);
     };
+}
+
+test "onFirstRow follows the drawn rows, and hard lines before any draw" {
+    var storage: [64]u8 = undefined;
+    var area = T.init(&storage);
+    _ = insert(&area, "abcdef");
+    try testing.expect(area.onFirstRow());
+    try drawAt(&area, 4);
+    try testing.expect(!area.onFirstRow());
+    _ = area.apply(.up);
+    try testing.expect(area.onFirstRow());
+    _ = area.clear();
+    area.drawn = null;
+    _ = insert(&area, "ab\ncd");
+    try testing.expect(!area.onFirstRow());
+    _ = area.apply(.up);
+    try testing.expect(area.onFirstRow());
 }
