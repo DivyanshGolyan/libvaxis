@@ -1063,3 +1063,20 @@ test "an explicit width method measures wrapping, the caret and cells whatever t
         try testing.expectEqual(@as(u16, 1), narrow.cursor.?.col);
     };
 }
+
+test "onFirstRow follows the drawn rows, and hard lines before any draw" {
+    var storage: [64]u8 = undefined;
+    var area = T.init(&storage);
+    _ = insert(&area, "abcdef");
+    try testing.expect(area.onFirstRow());
+    try drawAt(&area, 4);
+    try testing.expect(!area.onFirstRow());
+    _ = area.apply(.up);
+    try testing.expect(area.onFirstRow());
+    _ = area.clear();
+    area.drawn = null;
+    _ = insert(&area, "ab\ncd");
+    try testing.expect(!area.onFirstRow());
+    _ = area.apply(.up);
+    try testing.expect(area.onFirstRow());
+}

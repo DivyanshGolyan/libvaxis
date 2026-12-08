@@ -532,6 +532,13 @@ fn columnStop(bytes: []const u8, drawn: Drawn, line: layout.Line, stop: usize, c
     return if (cells > column) at else stop;
 }
 
+/// Whether the caret is on the first drawn row (the first hard line before
+/// any draw), where Up has no row to move to.
+pub fn onFirstRow(self: *const TextArea) bool {
+    const drawn = self.drawn orelse return self.hardLineStart() == 0;
+    return self.drawnRows(drawn).at == 0;
+}
+
 fn lineStart(self: *const TextArea) usize {
     const drawn = self.drawn orelse return self.hardLineStart();
     return self.drawnRows(drawn).current().start;
