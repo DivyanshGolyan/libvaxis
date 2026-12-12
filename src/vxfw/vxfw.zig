@@ -9,6 +9,7 @@ const assert = std.debug.assert;
 const Allocator = std.mem.Allocator;
 
 pub const App = @import("App.zig");
+pub const cell_line = @import("cell_line.zig");
 pub const clipboard = @import("clipboard/types.zig");
 
 // Widgets
@@ -145,6 +146,17 @@ pub const EventContext = struct {
     pub fn setMouseShape(self: *EventContext, shape: vaxis.Mouse.Shape) Allocator.Error!void {
         try self.addCmd(.{ .set_mouse_shape = shape });
         self.redraw = true;
+    }
+
+    /// Cancel only focus requests appended since the saved command count.
+    pub fn discardFocusRequestsSince(self: *EventContext, start: usize) void {
+        var kept = start;
+        for (self.cmds.items[start..]) |command| {
+            if (command == .request_focus) continue;
+            self.cmds.items[kept] = command;
+            kept += 1;
+        }
+        self.cmds.items.len = kept;
     }
 
     pub fn requestFocus(self: *EventContext, widget: Widget) Allocator.Error!void {
@@ -396,7 +408,7 @@ pub const Surface = struct {
     /// Pass DrawContext.cell_arena for early release after rendering. Passing
     /// the general frame arena still works, but retains cells until next frame.
     pub fn createBuffer(allocator: Allocator, size: Size) Allocator.Error![]vaxis.Cell {
-        const buffer = try allocator.alloc(vaxis.Cell, size.width * size.height);
+        const buffer = try allocator.alloc(vaxis.Cell, @as(usize, size.width) * size.height);
         @memset(buffer, .{ .default = true });
         return buffer;
     }
@@ -424,10 +436,30 @@ pub const Surface = struct {
         };
     }
 
+    /// Draw directly into this surface's cells. A container without cells
+    /// yields an empty window. Cursor changes stay on the scratch screen.
+    /// Keep the buffer and scratch screen alive while using the window or
+    /// its children. Do not deinit the scratch screen or free its buffer.
+    pub fn window(self: Surface, screen: *vaxis.Screen, method: vaxis.gwidth.Method) vaxis.Window {
+        const count = @as(usize, self.size.width) * self.size.height;
+        assert(self.buffer.len == 0 or self.buffer.len == count);
+        const size: Size = if (self.buffer.len == count) self.size else .{};
+        screen.* = .{ .width = size.width, .height = size.height, .width_method = method, .buf = self.buffer };
+        return .{
+            .x_off = 0,
+            .y_off = 0,
+            .parent_x_off = 0,
+            .parent_y_off = 0,
+            .width = size.width,
+            .height = size.height,
+            .screen = screen,
+        };
+    }
+
     pub fn writeCell(self: Surface, col: u16, row: u16, cell: vaxis.Cell) void {
         if (self.size.width <= col) return;
         if (self.size.height <= row) return;
-        const i = (row * self.size.width) + col;
+        const i = (@as(usize, row) * self.size.width) + col;
         assert(i < self.buffer.len);
         self.buffer[i] = cell;
     }
@@ -474,7 +506,7 @@ pub const Surface = struct {
     pub fn render(self: Surface, win: vaxis.Window, focused: Widget) Allocator.Error!void {
         // render self first
         if (self.buffer.len > 0) {
-            assert(self.buffer.len == self.size.width * self.size.height);
+            assert(self.buffer.len == @as(usize, self.size.width) * self.size.height);
             for (self.buffer, 0..) |cell, i| {
                 const row = i / self.size.width;
                 const col = i % self.size.width;
@@ -562,6 +594,36 @@ test "SubSurface: containsPoint" {
 
 test "refAllDecls" {
     std.testing.refAllDecls(@This());
+}
+
+test "Surface.window borrows cells and clips child writes" {
+    var cells: [6]vaxis.Cell = @splat(.{});
+    var surface: Surface = .{
+        .size = .{ .width = 3, .height = 2 },
+        .widget = undefined,
+        .buffer = &cells,
+        .children = &.{},
+    };
+    surface.writeCell(0, 0, .{ .char = .{ .grapheme = "a" } });
+    var screen: vaxis.Screen = undefined;
+    const win = surface.window(&screen, .unicode);
+    try testing.expectEqualStrings("a", win.readCell(0, 0).?.char.grapheme);
+    try testing.expectEqual(vaxis.gwidth.Method.unicode, win.screen.width_method);
+    const child = win.child(.{ .x_off = 1, .y_off = 1, .width = 1 });
+    child.writeCell(0, 0, .{ .char = .{ .grapheme = "b" } });
+    child.writeCell(1, 0, .{ .char = .{ .grapheme = "c" } });
+    try testing.expectEqualStrings("b", surface.readCell(1, 1).char.grapheme);
+    try testing.expectEqualDeep(vaxis.Cell{}, surface.readCell(2, 1));
+
+    surface.buffer = &.{};
+    const empty = surface.window(&screen, .wcwidth);
+    empty.writeCell(0, 0, .{});
+    try testing.expect(empty.readCell(0, 0) == null);
+
+    surface.size.height = 0;
+    const flat = surface.window(&screen, .unicode);
+    try testing.expectEqual(surface.size.width, flat.width);
+    try testing.expectEqual(0, flat.height);
 }
 
 test "Surface: satisfiesConstraints" {
@@ -692,4 +754,32 @@ test "DrawContext fitting uses the negotiated width method" {
         try std.testing.expectEqual(case.width, iter.next().?.width);
         try std.testing.expectEqual(@as(?vaxis.gwidth.FittingIterator.Item, null), iter.next());
     }
+}
+
+test "discardFocusRequestsSince keeps prior focus and preserves command order" {
+    var ctx: EventContext = .{ .alloc = testing.allocator, .io = testing.io, .cmds = .empty };
+    defer ctx.cmds.deinit(ctx.alloc);
+    var text: Text = .{ .text = "example" };
+    try ctx.requestFocus(text.widget());
+    const start = ctx.cmds.items.len;
+    try ctx.requestFocus(text.widget());
+    try ctx.queueRefresh();
+    try ctx.requestFocus(text.widget());
+    try ctx.setMouseShape(.pointer);
+    ctx.discardFocusRequestsSince(start);
+    try testing.expectEqual(@as(usize, 3), ctx.cmds.items.len);
+    try testing.expect(ctx.cmds.items[0].request_focus.eql(text.widget()));
+    try testing.expect(ctx.cmds.items[1] == .queue_refresh);
+    try testing.expectEqual(vaxis.Mouse.Shape.pointer, ctx.cmds.items[2].set_mouse_shape);
+}
+
+test "Surface: buffer over 65535 cells" {
+    const surf = try Surface.init(testing.allocator, undefined, .{ .width = 2, .height = 40000 });
+    defer testing.allocator.free(surf.buffer);
+    try testing.expectEqual(80000, surf.buffer.len);
+
+    const cell: vaxis.Cell = .{ .char = .{ .grapheme = "x", .width = 1 } };
+    surf.writeCell(1, 39999, cell);
+    try testing.expectEqualStrings("x", surf.readCell(1, 39999).char.grapheme);
+    try testing.expectEqual(79998, surf.trimHeight(39999).buffer.len);
 }
