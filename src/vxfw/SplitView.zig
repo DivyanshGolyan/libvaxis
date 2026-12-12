@@ -12,6 +12,8 @@ style: vaxis.Style = .{},
 /// One cell of text to paint between the panes.
 divider: []const u8 = "│",
 draggable: bool = true,
+/// Include the last column of the left pane in the resize target without repainting it.
+resize_lhs_edge: bool = false,
 /// Minimum and maximum width of the constrained pane.
 min_width: u16 = 0,
 max_width: ?u16 = null,
@@ -46,10 +48,12 @@ pub const Geometry = struct {
     rhs: Pane = .{},
     divider_col: ?u16 = null,
     resize: ?Resize = null,
+    edge_col: ?u16 = null,
 
     pub fn regionAt(self: Geometry, mouse: vaxis.Mouse) ?Region {
         if (mouse.col < 0 or mouse.row < 0 or mouse.col >= self.size.width or mouse.row >= self.size.height) return null;
         if (self.divider_col) |col| if (mouse.col == col) return .divider;
+        if (self.edge_col) |col| if (mouse.col == col) return .divider;
         return if (mouse.col < self.lhs.width) .lhs else .rhs;
     }
 
@@ -87,13 +91,15 @@ fn layout(self: *const SplitView, size: vxfw.Size) Geometry {
     const min = @min(self.min_width, max);
     const width = std.math.clamp(self.width, min, max);
     const other = available - width;
+    const active = fits and self.draggable and min < max;
     const lhs_width = if (self.constrain == .lhs) width else other;
     return .{
         .size = size,
         .lhs = .{ .width = lhs_width },
         .rhs = .{ .col = lhs_width + @as(u16, if (fits) 1 else 0), .width = if (self.constrain == .rhs) width else other },
         .divider_col = if (fits) lhs_width else null,
-        .resize = if (fits and self.draggable and min < max) .{ .side = self.constrain, .min = min, .max = max } else null,
+        .edge_col = if (active and self.resize_lhs_edge and lhs_width > 0) lhs_width - 1 else null,
+        .resize = if (active) .{ .side = self.constrain, .min = min, .max = max } else null,
     };
 }
 
@@ -126,6 +132,13 @@ fn drawDivider(raw: *anyopaque, ctx: vxfw.DrawContext) Allocator.Error!vxfw.Surf
     return surface;
 }
 
+fn drawEdge(raw: *anyopaque, ctx: vxfw.DrawContext) Allocator.Error!vxfw.Surface {
+    var surface = vxfw.Surface.empty(.{ .userdata = raw, .eventHandler = dragDivider, .drawFn = drawEdge });
+    surface.size = ctx.max.size();
+    surface.mouse_grab = .@"ew-resize";
+    return surface;
+}
+
 fn drawPane(ctx: vxfw.DrawContext, child: vxfw.Widget, pane: Pane, height: u16) Allocator.Error!vxfw.SubSurface {
     const size: vxfw.Size = .{ .width = pane.width, .height = height };
     return .{
@@ -144,7 +157,7 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) Allocator.Error!vxfw.Surface {
         surface.size = size;
         return surface;
     }
-    var children = try std.ArrayList(vxfw.SubSurface).initCapacity(ctx.arena, 3);
+    var children = try std.ArrayList(vxfw.SubSurface).initCapacity(ctx.arena, if (placed.edge_col != null) 4 else 3);
     if (placed.lhs.width > 0) children.appendAssumeCapacity(try drawPane(ctx, self.lhs, placed.lhs, size.height));
     if (placed.divider_col) |col| {
         const divider_size: vxfw.Size = .{ .width = 1, .height = size.height };
@@ -155,6 +168,13 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) Allocator.Error!vxfw.Surface {
         children.appendAssumeCapacity(.{ .origin = .{ .row = 0, .col = col }, .surface = surface });
     }
     if (placed.rhs.width > 0) children.appendAssumeCapacity(try drawPane(ctx, self.rhs, placed.rhs, size.height));
+    if (placed.edge_col) |col| {
+        const edge_size: vxfw.Size = .{ .width = 1, .height = size.height };
+        children.appendAssumeCapacity(.{
+            .origin = .{ .row = 0, .col = col },
+            .surface = try drawEdge(raw, ctx.withConstraints(edge_size, .fromSize(edge_size))),
+        });
+    }
     self.drawn = placed;
     return .{ .size = size, .widget = self.widget(), .buffer = &.{}, .children = children.items };
 }
@@ -216,6 +236,55 @@ test SplitView {
         event_ctx.mouse_grabbed = false;
         event_ctx.redraw = false;
     }
+}
+
+test "SplitView can resize from the left pane edge without covering its cells" {
+    const testing = std.testing;
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    vxfw.DrawContext.init(.unicode);
+    const ctx: vxfw.DrawContext = .{
+        .arena = arena.allocator(),
+        .cell_arena = arena.allocator(),
+        .min = .{},
+        .max = .{ .width = 16, .height = 3 },
+        .cell_size = .{},
+    };
+    const pane: vxfw.Text = .{ .text = "sidebar|", .width_basis = .parent };
+    var split: SplitView = .{ .lhs = pane.widget(), .rhs = pane.widget(), .width = 8 };
+    var mouse: vaxis.Mouse = .{ .row = 1, .col = 7, .type = .press, .button = .left, .mods = .{} };
+    _ = try split.widget().draw(ctx);
+    try testing.expectEqual(.lhs, split.geometry().regionAt(mouse));
+    split.resize_lhs_edge = true;
+    const frame = try split.widget().draw(ctx);
+    try testing.expectEqualStrings("|", frame.children[0].surface.readCell(7, 0).char.grapheme);
+    const edge = frame.children[3];
+    try testing.expectEqual(7, edge.origin.col);
+    try testing.expectEqual(0, edge.surface.buffer.len);
+    try testing.expect(!edge.surface.widget.eql(frame.children[1].surface.widget));
+    var events: vxfw.EventContext = .{ .io = testing.io, .alloc = arena.allocator(), .cmds = .empty, .mouse_grabbed = true };
+    for ([_]vxfw.SubSurface{ edge, frame.children[1] }) |handle| {
+        split.width = 8;
+        mouse.col = @intCast(handle.origin.col);
+        try testing.expectEqual(.divider, split.geometry().regionAt(mouse));
+        try testing.expectEqual(.@"ew-resize", handle.surface.mouse_grab);
+        var drag = mouse;
+        drag.type = .drag;
+        drag.col = 3;
+        try handle.surface.widget.handleEvent(&events, .{ .mouse = drag });
+        try testing.expectEqual(11, split.width);
+    }
+    split.width = 8;
+    mouse.col = 6;
+    try testing.expectEqual(.lhs, split.geometry().regionAt(mouse));
+    mouse.col = 7;
+    split.draggable = false;
+    _ = try split.widget().draw(ctx);
+    try testing.expectEqual(.lhs, split.geometry().regionAt(mouse));
+    split.draggable = true;
+    split.width = 0;
+    _ = try split.widget().draw(ctx);
+    try testing.expectEqual(null, split.geometry().edge_col);
 }
 
 test "SplitView restores its preference after narrow or hidden frames" {
