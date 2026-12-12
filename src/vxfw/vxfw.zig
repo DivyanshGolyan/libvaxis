@@ -147,6 +147,17 @@ pub const EventContext = struct {
         self.redraw = true;
     }
 
+    /// Cancel only focus requests appended since the saved command count.
+    pub fn discardFocusRequestsSince(self: *EventContext, start: usize) void {
+        var kept = start;
+        for (self.cmds.items[start..]) |command| {
+            if (command == .request_focus) continue;
+            self.cmds.items[kept] = command;
+            kept += 1;
+        }
+        self.cmds.items.len = kept;
+    }
+
     pub fn requestFocus(self: *EventContext, widget: Widget) Allocator.Error!void {
         try self.addCmd(.{ .request_focus = widget });
     }
@@ -742,6 +753,23 @@ test "DrawContext fitting uses the negotiated width method" {
         try std.testing.expectEqual(case.width, iter.next().?.width);
         try std.testing.expectEqual(@as(?vaxis.gwidth.FittingIterator.Item, null), iter.next());
     }
+}
+
+test "discardFocusRequestsSince keeps prior focus and preserves command order" {
+    var ctx: EventContext = .{ .alloc = testing.allocator, .io = testing.io, .cmds = .empty };
+    defer ctx.cmds.deinit(ctx.alloc);
+    var text: Text = .{ .text = "example" };
+    try ctx.requestFocus(text.widget());
+    const start = ctx.cmds.items.len;
+    try ctx.requestFocus(text.widget());
+    try ctx.queueRefresh();
+    try ctx.requestFocus(text.widget());
+    try ctx.setMouseShape(.pointer);
+    ctx.discardFocusRequestsSince(start);
+    try testing.expectEqual(@as(usize, 3), ctx.cmds.items.len);
+    try testing.expect(ctx.cmds.items[0].request_focus.eql(text.widget()));
+    try testing.expect(ctx.cmds.items[1] == .queue_refresh);
+    try testing.expectEqual(vaxis.Mouse.Shape.pointer, ctx.cmds.items[2].set_mouse_shape);
 }
 
 test "Surface: buffer over 65535 cells" {
