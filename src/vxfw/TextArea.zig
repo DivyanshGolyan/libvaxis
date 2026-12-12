@@ -145,6 +145,19 @@ pub fn text(self: *const TextArea) []const u8 {
     return self.buffer[0..self.length];
 }
 
+pub fn capacity(self: *const TextArea) usize {
+    return self.buffer.len;
+}
+
+pub fn pasting(self: *const TextArea) bool {
+    return self.paste_state != null;
+}
+
+/// Whether a streaming insert or paste is waiting for UTF-8 continuation bytes.
+pub fn hasPartialScalar(self: *const TextArea) bool {
+    return self.partial_length != 0;
+}
+
 /// The caret's byte offset, always on an extended-grapheme boundary.
 pub fn byteOffsetToCursor(self: *const TextArea) usize {
     return self.cursor;
@@ -539,6 +552,13 @@ pub fn onFirstRow(self: *const TextArea) bool {
     return self.drawnRows(drawn).at == 0;
 }
 
+/// Whether Down has no row to move to, using hard lines before the first draw.
+pub fn onLastRow(self: *const TextArea) bool {
+    const drawn = self.drawn orelse return self.hardLineEnd() == self.length;
+    const rows = self.drawnRows(drawn);
+    return rows.at + 1 >= rows.count;
+}
+
 fn lineStart(self: *const TextArea) usize {
     const drawn = self.drawn orelse return self.hardLineStart();
     return self.drawnRows(drawn).current().start;
@@ -692,6 +712,16 @@ fn defaultAction(key: vaxis.Key) ?Action {
     return null;
 }
 
+/// Decode one bracketed paste key. Supplied text is borrowed from the event.
+/// Enter and Ctrl-J stay distinct so feedPaste can fold CRLF across events.
+pub fn pasteBytes(key: vaxis.Key, precedence: enum { text_first, controls_first }) ?[]const u8 {
+    if (precedence == .text_first and key.text != null) return key.text;
+    if (key.matchExact(vaxis.Key.enter, .{})) return "\r";
+    if (key.matchExact('j', .{ .ctrl = true })) return "\n";
+    if (key.matchExact(vaxis.Key.tab, .{})) return "\t";
+    return key.text;
+}
+
 /// Defaults require stable-recipient paste routing until the end marker. OSC52
 /// paste is deliberately unhandled: its permission and allocation belong to the
 /// requester. With bindings=none, call semantic actions from your own adapter.
@@ -711,7 +741,7 @@ pub fn handleEvent(self: *TextArea, ctx: *vxfw.EventContext, event: vxfw.Event) 
         },
         .key_press => |key| {
             if (self.paste_state != null) {
-                const bytes = key.text orelse if (key.matchExact(vaxis.Key.enter, .{})) "\r" else if (key.matchExact('j', .{ .ctrl = true })) "\n" else if (key.matchExact(vaxis.Key.tab, .{})) "\t" else "\x00";
+                const bytes = pasteBytes(key, .text_first) orelse "\x00";
                 _ = try self.dispatch(ctx, .{ .feedPaste = bytes });
             } else if (defaultAction(key)) |action| {
                 // Parser text is a complete event, unlike the streaming API.
