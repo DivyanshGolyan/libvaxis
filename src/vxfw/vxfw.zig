@@ -9,6 +9,7 @@ const assert = std.debug.assert;
 const Allocator = std.mem.Allocator;
 
 pub const App = @import("App.zig");
+pub const cell_line = @import("cell_line.zig");
 pub const clipboard = @import("clipboard/types.zig");
 
 // Widgets
