@@ -1,3 +1,4 @@
+const builtin = @import("builtin");
 const std = @import("std");
 const vaxis = @import("../main.zig");
 const vxfw = @import("vxfw.zig");
@@ -17,6 +18,7 @@ tty: vaxis.Tty,
 vx: vaxis.Vaxis,
 timers: std.ArrayList(vxfw.Tick),
 wants_focus: ?vxfw.Widget,
+terminal_disconnected: bool = false,
 
 /// Runtime options
 pub const Options = struct {
@@ -46,28 +48,69 @@ pub fn init(io: std.Io, allocator: Allocator, env_map: *std.process.Environ.Map,
 
 pub fn deinit(self: *App) void {
     self.timers.deinit(self.allocator);
-    self.vx.deinit(self.allocator, self.tty.writer());
-    self.tty.deinit();
+    if (self.terminal_disconnected) {
+        var buffer: [128]u8 = undefined;
+        var discard: std.Io.Writer.Discarding = .init(&buffer);
+        self.vx.deinit(self.allocator, &discard.writer);
+    } else {
+        self.vx.deinit(self.allocator, self.tty.writer());
+    }
+    if (!builtin.is_test and builtin.os.tag != .windows) {
+        self.tty.deinitAfterHangup(self.terminal_disconnected);
+    } else {
+        self.tty.deinit();
+    }
 }
 
 pub fn run(self: *App, widget: vxfw.Widget, opts: Options) anyerror!void {
+    self.terminal_disconnected = false;
+    self.runLoop(widget, opts) catch |err| {
+        // Widgets can return the same errors as the terminal.
+        if (err == error.TerminalDisconnected and self.terminal_disconnected) return;
+        return err;
+    };
+}
+
+fn terminalWriteError(self: *App, err: anyerror) anyerror {
+    if (!builtin.is_test and builtin.os.tag != .windows and self.tty.writeHungUp(err)) {
+        self.terminal_disconnected = true;
+        return error.TerminalDisconnected;
+    }
+    return err;
+}
+
+fn postInitialEvents(self: *App, loop: *EventLoop) !void {
+    for ([_]vxfw.Event{ .init, .focus_in }) |event| {
+        loop.postEvent(event) catch |err| {
+            if (err != error.EndOfStream) return err;
+            self.terminal_disconnected = true;
+            return;
+        };
+    }
+}
+
+fn runLoop(self: *App, widget: vxfw.Widget, opts: Options) anyerror!void {
     const tty = &self.tty;
     const vx = &self.vx;
 
     var loop: EventLoop = .init(self.io, tty, vx);
     try loop.start();
-    defer loop.stop();
+    defer {
+        loop.stop();
+        while (loop.tryEvent() catch null) |event| switch (event) {
+            .paste => |text| self.allocator.free(text),
+            else => {},
+        };
+    }
 
-    // Send the init event
-    try loop.postEvent(.init);
-    // Also always initialize the app with a focus event
-    try loop.postEvent(.focus_in);
+    try self.postInitialEvents(&loop);
+    if (self.terminal_disconnected) return;
 
-    try vx.enterAltScreen(tty.writer());
-    try vx.queryTerminal(tty.writer(), .fromSeconds(1));
+    vx.enterAltScreen(tty.writer()) catch |err| return self.terminalWriteError(err);
+    vx.queryTerminal(tty.writer(), .fromSeconds(1)) catch |err| return self.terminalWriteError(err);
     vx.setPasteAllocator(self.allocator);
-    try vx.setBracketedPaste(tty.writer(), true);
-    try vx.subscribeToColorSchemeUpdates(tty.writer());
+    vx.setBracketedPaste(tty.writer(), true) catch |err| return self.terminalWriteError(err);
+    vx.subscribeToColorSchemeUpdates(tty.writer()) catch |err| return self.terminalWriteError(err);
 
     // This part deserves a comment. loop.installResizeHandler installs
     // a signal handler for the tty. We wait to installResizeHandler the
@@ -79,7 +122,7 @@ pub fn run(self: *App, widget: vxfw.Widget, opts: Options) anyerror!void {
 
     // NOTE: We don't use pixel mouse anywhere
     vx.caps.sgr_pixels = false;
-    try vx.setMouseMode(tty.writer(), true);
+    vx.setMouseMode(tty.writer(), true) catch |err| return self.terminalWriteError(err);
 
     vxfw.DrawContext.init(vx.screen.width_method);
 
@@ -126,6 +169,7 @@ pub fn run(self: *App, widget: vxfw.Widget, opts: Options) anyerror!void {
 
         try self.checkTimers(&ctx);
         try self.dispatchEvents(&loop, &ctx, &mouse_handler, &focus_handler);
+        if (self.terminal_disconnected) return;
 
         // If we have a focus change, handle that event before we layout
         try self.updateFocus(&ctx, &focus_handler);
@@ -184,6 +228,7 @@ fn dispatchEvents(
     for (0..loop.queue.buf.len) |_| {
         const event = (loop.tryEvent() catch |err| switch (err) {
             error.EndOfStream => {
+                self.terminal_disconnected = true;
                 ctx.quit = true;
                 return;
             },
@@ -212,7 +257,7 @@ fn dispatchEvents(
                 try self.handleCommand(&ctx.cmds);
             },
             .winsize => |ws| {
-                try self.vx.resize(self.allocator, self.tty.writer(), ws);
+                self.vx.resize(self.allocator, self.tty.writer(), ws) catch |err| return self.terminalWriteError(err);
                 ctx.redraw = true;
             },
             else => {
@@ -265,7 +310,7 @@ fn render(
     });
     surface.render(root_win, focused_widget);
 
-    try vx.render(tty.writer());
+    vx.render(tty.writer()) catch |err| return self.terminalWriteError(err);
 }
 
 fn addTick(self: *App, tick: vxfw.Tick) Allocator.Error!void {
@@ -273,16 +318,27 @@ fn addTick(self: *App, tick: vxfw.Tick) Allocator.Error!void {
     std.sort.insertion(vxfw.Tick, self.timers.items, {}, vxfw.Tick.lessThan);
 }
 
-fn handleCommand(self: *App, cmds: *vxfw.CommandList) Allocator.Error!void {
-    defer cmds.clearRetainingCapacity();
+fn handleCommand(self: *App, cmds: *vxfw.CommandList) (Allocator.Error || error{TerminalDisconnected})!void {
+    // A disconnect can leave commands after the failed write unprocessed.
+    defer {
+        for (cmds.items) |cmd| switch (cmd) {
+            .copy_to_clipboard, .set_title => |content| self.allocator.free(content),
+            .notify => |notification| {
+                if (notification.title) |title| self.allocator.free(title);
+                self.allocator.free(notification.body);
+            },
+            else => {},
+        };
+        cmds.clearRetainingCapacity();
+    }
     for (cmds.items) |cmd| {
         switch (cmd) {
             .tick => |tick| try self.addTick(tick),
             .set_mouse_shape => |shape| self.vx.setMouseShape(shape),
             .request_focus => |widget| self.wants_focus = widget,
             .copy_to_clipboard => |content| {
-                defer self.allocator.free(content);
                 self.vx.copyToSystemClipboard(self.tty.writer(), content, self.allocator) catch |err| {
+                    if (self.terminalWriteError(err) == error.TerminalDisconnected) return error.TerminalDisconnected;
                     switch (err) {
                         error.OutOfMemory => return Allocator.Error.OutOfMemory,
                         else => std.log.err("copy error: {}", .{err}),
@@ -290,24 +346,21 @@ fn handleCommand(self: *App, cmds: *vxfw.CommandList) Allocator.Error!void {
                 };
             },
             .set_title => |title| {
-                defer self.allocator.free(title);
                 self.vx.setTitle(self.tty.writer(), title) catch |err| {
+                    if (self.terminalWriteError(err) == error.TerminalDisconnected) return error.TerminalDisconnected;
                     std.log.err("set_title error: {}", .{err});
                 };
             },
             .queue_refresh => self.vx.queueRefresh(),
             .notify => |notification| {
                 self.vx.notify(self.tty.writer(), notification.title, notification.body) catch |err| {
+                    if (self.terminalWriteError(err) == error.TerminalDisconnected) return error.TerminalDisconnected;
                     std.log.err("notify error: {}", .{err});
                 };
-                const alloc = self.allocator;
-                if (notification.title) |title| {
-                    alloc.free(title);
-                }
-                alloc.free(notification.body);
             },
             .query_color => |kind| {
                 self.vx.queryColor(self.tty.writer(), kind) catch |err| {
+                    if (self.terminalWriteError(err) == error.TerminalDisconnected) return error.TerminalDisconnected;
                     std.log.err("queryColor error: {}", .{err});
                 };
             },
@@ -607,10 +660,15 @@ const FocusHandler = struct {
         assert(widget.eventHandler != null);
         if (self.focused_widget.eql(widget)) return;
 
+        defer resetEventState(ctx);
         ctx.phase = .at_target;
+        ctx.consume_event = false;
         try self.focused_widget.handleEvent(ctx, .focus_out);
         self.focused_widget = widget;
+        ctx.phase = .at_target;
+        ctx.consume_event = false;
         try self.focused_widget.handleEvent(ctx, .focus_in);
+        ctx.redraw = true;
     }
 
     fn handleEvent(self: *FocusHandler, ctx: *vxfw.EventContext, event: vxfw.Event) anyerror!void {
@@ -653,6 +711,9 @@ test "a focus request made while handling focus_in is applied" {
         // A container hands the focus it receives to its child.
         fn handle(raw: *anyopaque, ctx: *vxfw.EventContext, event: vxfw.Event) anyerror!void {
             const self: *@This() = @ptrCast(@alignCast(raw));
+            try std.testing.expectEqual(vxfw.EventContext.Phase.at_target, ctx.phase);
+            try std.testing.expect(!ctx.consume_event);
+            ctx.consumeEvent();
             if (event == .focus_in) if (self.child) |child| try ctx.requestFocus(child.widget());
         }
 
@@ -676,9 +737,16 @@ test "a focus request made while handling focus_in is applied" {
     var ctx: vxfw.EventContext = .{ .io = testing.io, .alloc = testing.allocator, .cmds = .empty };
     defer ctx.cmds.deinit(testing.allocator);
 
+    ctx.redraw = false;
     app.wants_focus = screen.widget();
     try app.updateFocus(&ctx, &focus);
+    try testing.expect(ctx.redraw);
+    try testing.expect(!ctx.consume_event);
     try testing.expect(focus.focused_widget.eql(leaf.widget()));
+    ctx.redraw = false;
+    app.wants_focus = leaf.widget();
+    try app.updateFocus(&ctx, &focus);
+    try testing.expect(!ctx.redraw);
     try testing.expectEqual(@as(?Widget, null), app.wants_focus);
 }
 
@@ -864,6 +932,26 @@ test "event dispatch unlocks before handlers and yields a continuously replenish
     try testing.expectEqual(1, test_widget.ticks);
 }
 
+test "startup accepts terminal EOF but propagates other queue failures" {
+    const testing = std.testing;
+    var app: App = .{
+        .io = testing.io,
+        .allocator = testing.allocator,
+        .tty = undefined,
+        .vx = undefined,
+        .timers = .empty,
+        .wants_focus = null,
+    };
+    var loop: EventLoop = .init(testing.io, &app.tty, &app.vx);
+    loop.queue.close(error.InputOutput);
+    try testing.expectError(error.InputOutput, app.postInitialEvents(&loop));
+    try testing.expect(!app.terminal_disconnected);
+    loop.queue.reopen();
+    loop.queue.close(error.EndOfStream);
+    try app.postInitialEvents(&loop);
+    try testing.expect(app.terminal_disconnected);
+}
+
 test "terminal EOF quits but other input errors and callback EOF propagate" {
     const testing = std.testing;
     var app: App = .{
@@ -893,15 +981,19 @@ test "terminal EOF quits but other input errors and callback EOF propagate" {
     loop.queue.close(error.EndOfStream);
     try app.dispatchEvents(&loop, &ctx, &mouse, &focus);
     try testing.expect(ctx.quit);
+    try testing.expect(app.terminal_disconnected);
+    app.terminal_disconnected = false;
     ctx.quit = false;
     loop.queue.reopen();
     loop.queue.close(error.InputOutput);
     try testing.expectError(error.InputOutput, app.dispatchEvents(&loop, &ctx, &mouse, &focus));
     try testing.expect(!ctx.quit);
+    try testing.expect(!app.terminal_disconnected);
     loop.queue.reopen();
     try loop.postEvent(.{ .key_press = .{ .codepoint = 'x' } });
     try testing.expectError(error.EndOfStream, app.dispatchEvents(&loop, &ctx, &mouse, &focus));
     try testing.expect(!ctx.quit);
+    try testing.expect(!app.terminal_disconnected);
 }
 
 test "timer consume does not leak to the next event" {

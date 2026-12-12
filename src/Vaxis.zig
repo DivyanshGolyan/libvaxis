@@ -965,6 +965,7 @@ pub fn render(self: *Vaxis, tty: *std.Io.Writer) !void {
         self.screen_last.cursor_shape = self.screen.cursor_shape;
     }
 
+    try tty.writeAll(ctlseqs.sgr_reset);
     try tty.writeAll(ctlseqs.sync_reset);
     try tty.flush();
 }
@@ -1485,6 +1486,13 @@ pub fn setTerminalForegroundColor(self: *Vaxis, tty: *std.Io.Writer, rgb: [3]u8)
     self.state.changed_default_fg = true;
 }
 
+/// Restore the terminal's configured background color.
+pub fn resetTerminalBackgroundColor(self: *Vaxis, tty: *std.Io.Writer) !void {
+    try tty.writeAll(ctlseqs.osc11_reset);
+    try tty.flush();
+    self.state.changed_default_bg = false;
+}
+
 /// Set the default terminal background color
 pub fn setTerminalBackgroundColor(self: *Vaxis, tty: *std.Io.Writer, rgb: [3]u8) !void {
     try tty.print(ctlseqs.osc11_set, .{ rgb[0], rgb[0], rgb[1], rgb[1], rgb[2], rgb[2] });
@@ -1884,6 +1892,23 @@ pub fn setTerminalWorkingDirectory(_: *Vaxis, tty: *std.Io.Writer, path: []const
     try tty.flush();
 }
 
+test "resetTerminalBackgroundColor retries a failed reset and avoids a second reset on exit" {
+    var env = try std.testing.environ.createMap(std.testing.allocator);
+    defer env.deinit();
+    var vx = try Vaxis.init(std.testing.io, std.testing.allocator, &env, .{});
+    var writer: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer writer.deinit();
+    defer vx.deinit(std.testing.allocator, &writer.writer);
+    try vx.setTerminalBackgroundColor(&writer.writer, .{ 0, 0, 0 });
+    var failing: std.Io.Writer = .failing;
+    try std.testing.expectError(error.WriteFailed, vx.resetTerminalBackgroundColor(&failing));
+    try vx.resetState(&writer.writer);
+    try vx.setTerminalBackgroundColor(&writer.writer, .{ 1, 2, 3 });
+    try vx.resetTerminalBackgroundColor(&writer.writer);
+    try vx.resetState(&writer.writer);
+    try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, writer.written(), ctlseqs.osc11_reset));
+}
+
 test "queryCursorPosition: failed write does not leave a pending request" {
     var env = try std.testing.environ.createMap(std.testing.allocator);
     defer env.deinit();
@@ -1993,6 +2018,34 @@ test "render: no output when no changes" {
     const output = try render_writer.toOwnedSlice();
     defer std.testing.allocator.free(output);
     try std.testing.expectEqual(@as(usize, 0), output.len);
+}
+
+test "render: a frame leaves no styling active after it" {
+    const io = std.testing.io;
+    var env_map = try std.testing.environ.createMap(std.testing.allocator);
+    defer env_map.deinit();
+    var vx = try Vaxis.init(io, std.testing.allocator, &env_map, .{});
+    var deinit_writer: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer deinit_writer.deinit();
+    defer vx.deinit(std.testing.allocator, &deinit_writer.writer);
+
+    var setup_writer: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer setup_writer.deinit();
+    try vx.resize(
+        std.testing.allocator,
+        &setup_writer.writer,
+        .{ .rows = 2, .cols = 4, .x_pixel = 0, .y_pixel = 0 },
+    );
+    vx.window().fill(.{ .style = .{ .fg = .{ .index = 1 }, .bg = .{ .index = 4 }, .bold = true } });
+
+    var render_writer: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer render_writer.deinit();
+    try vx.render(&render_writer.writer);
+    try std.testing.expect(std.mem.endsWith(
+        u8,
+        render_writer.written(),
+        ctlseqs.sgr_reset ++ ctlseqs.sync_reset,
+    ));
 }
 
 test "render: no output when nothing changed and the cursor is visible" {
