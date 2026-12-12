@@ -396,7 +396,7 @@ pub const Surface = struct {
     /// Pass DrawContext.cell_arena for early release after rendering. Passing
     /// the general frame arena still works, but retains cells until next frame.
     pub fn createBuffer(allocator: Allocator, size: Size) Allocator.Error![]vaxis.Cell {
-        const buffer = try allocator.alloc(vaxis.Cell, size.width * size.height);
+        const buffer = try allocator.alloc(vaxis.Cell, @as(usize, size.width) * size.height);
         @memset(buffer, .{ .default = true });
         return buffer;
     }
@@ -427,7 +427,7 @@ pub const Surface = struct {
     pub fn writeCell(self: Surface, col: u16, row: u16, cell: vaxis.Cell) void {
         if (self.size.width <= col) return;
         if (self.size.height <= row) return;
-        const i = (row * self.size.width) + col;
+        const i = (@as(usize, row) * self.size.width) + col;
         assert(i < self.buffer.len);
         self.buffer[i] = cell;
     }
@@ -474,7 +474,7 @@ pub const Surface = struct {
     pub fn render(self: Surface, win: vaxis.Window, focused: Widget) Allocator.Error!void {
         // render self first
         if (self.buffer.len > 0) {
-            assert(self.buffer.len == self.size.width * self.size.height);
+            assert(self.buffer.len == @as(usize, self.size.width) * self.size.height);
             for (self.buffer, 0..) |cell, i| {
                 const row = i / self.size.width;
                 const col = i % self.size.width;
@@ -692,4 +692,15 @@ test "DrawContext fitting uses the negotiated width method" {
         try std.testing.expectEqual(case.width, iter.next().?.width);
         try std.testing.expectEqual(@as(?vaxis.gwidth.FittingIterator.Item, null), iter.next());
     }
+}
+
+test "Surface: buffer over 65535 cells" {
+    const surf = try Surface.init(testing.allocator, undefined, .{ .width = 2, .height = 40000 });
+    defer testing.allocator.free(surf.buffer);
+    try testing.expectEqual(80000, surf.buffer.len);
+
+    const cell: vaxis.Cell = .{ .char = .{ .grapheme = "x", .width = 1 } };
+    surf.writeCell(1, 39999, cell);
+    try testing.expectEqualStrings("x", surf.readCell(1, 39999).char.grapheme);
+    try testing.expectEqual(79998, surf.trimHeight(39999).buffer.len);
 }
