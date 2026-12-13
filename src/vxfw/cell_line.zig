@@ -51,7 +51,7 @@ pub fn paint(ctx: vxfw.DrawContext, surface: vxfw.Surface, text: []const u8, sta
 const Target = struct { surface: vxfw.Surface, row: u16, col: u16, style: vaxis.Style };
 
 fn walk(ctx: vxfw.DrawContext, text: []const u8, limit: u16, target: ?Target) Fit {
-    var iter = ctx.fittingIterator(text, limit);
+    var iter = vaxis.gwidth.ClipIterator.init(text, limit, ctx.widthMethod());
     var width: u16 = 0;
     var end: usize = 0;
     while (iter.next()) |part| {
