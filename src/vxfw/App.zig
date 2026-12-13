@@ -1210,6 +1210,38 @@ test "focus requests redraw the cursor and route the next input batch" {
     }
 }
 
+test "FocusHandler: a FlexColumn child below the last row keeps focus" {
+    const top: vxfw.Text = .{ .text = "top" };
+    const inner: vxfw.Text = .{ .text = "inner" };
+    const border: vxfw.Border = .{ .child = inner.widget() };
+    const column: vxfw.FlexColumn = .{ .children = &.{
+        .{ .widget = top.widget(), .flex = 0 },
+        .{ .widget = border.widget(), .flex = 0 },
+    } };
+
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    vxfw.DrawContext.init(.unicode);
+    var cells = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer cells.deinit();
+    var handler = FocusHandler.init(std.testing.allocator, column.widget());
+    defer handler.deinit(std.testing.allocator);
+    handler.focused_widget = inner.widget();
+    for ([_]u16{ 5, 1, 0, 5 }) |height| {
+        const surface = try column.draw(.{
+            .arena = arena.allocator(),
+            .cell_arena = cells.allocator(),
+            .min = .{},
+            .max = .{ .width = 10, .height = height },
+            .cell_size = .{},
+        });
+        if (height <= 1) try std.testing.expectEqual(0, surface.children[1].surface.size.height);
+        _ = cells.reset(.free_all);
+        try handler.update(std.testing.allocator, surface);
+        try std.testing.expect(handler.focused_widget.eql(inner.widget()));
+    }
+}
+
 test "FocusHandler: removed focus falls back to root without calling the removed widget" {
     const testing = std.testing;
     const Record = struct {
