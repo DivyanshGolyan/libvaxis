@@ -507,8 +507,8 @@ pub fn handleEventGeneric(self: anytype, vx: *Vaxis, cache: *GraphemeCache, Even
                 },
                 .cap_unicode => {
                     log.info("unicode capability detected", .{});
-                    vx.caps.unicode = .unicode;
-                    vx.screen.width_method = .unicode;
+                    if (vx.caps.unicode != .unicode_wide_devanagari) vx.caps.unicode = .unicode;
+                    vx.screen.width_method = vx.caps.unicode;
                 },
                 .cap_sgr_pixels => {
                     log.info("pixel mouse capability detected", .{});
@@ -1097,4 +1097,68 @@ fn feedForTest(
     const result = try parser.parse(input, null);
     try std.testing.expectEqual(input.len, result.n);
     if (result.event) |event| try handleEventGeneric(loop, vx, cache, Event, event, null);
+}
+
+test "alternate screen width measurement respects Unicode mode, OSC 66 and partial replies" {
+    const testing = std.testing;
+    var env = try testing.environ.createMap(testing.allocator);
+    defer env.deinit();
+    var tty = try Tty.init(testing.io, &.{});
+    defer tty.deinit();
+    const Event = union(enum) { key_press: vaxis.Key };
+    const Case = struct {
+        columns: u16 = 9,
+        mode: []const u8 = "\x1b[?2027;1$y",
+        first: []const u8 = "\x1b[1;1R",
+        second: []const u8 = "\x1b[1;7R",
+        width: u16 = 2,
+        scaled: bool = false,
+        explicit: bool = false,
+    };
+    const cases = if (builtin.os.tag == .windows) [_]Case{
+        .{ .second = "\x1b[1;1R", .width = 3 },
+        .{ .first = "\x1b[1;2R", .second = "\x1b[1;3R", .explicit = true, .scaled = true },
+    } else [_]Case{
+        .{ .width = 3 },
+        .{ .columns = 0, .second = "\x1b[1;1R" },
+        .{ .columns = 7, .second = "\x1b[1;3R", .scaled = true },
+        .{ .columns = 8, .second = "\x1b[1;1R" },
+        .{ .second = "\x1b[1;6R" },
+        .{ .second = "" },
+        .{ .first = "" },
+        .{ .mode = "\x1b[?2027;2$y" },
+        .{ .mode = "\x1b[?2027;3$y", .width = 3 },
+        .{ .first = "\x1b[1;2R", .explicit = true },
+        .{ .first = "\x1b[1;2R", .second = "\x1b[1;8R", .explicit = true, .scaled = true },
+        .{ .second = "\x1b[1;9R", .width = 3, .scaled = true },
+    };
+    for (cases) |case| {
+        var vx = try vaxis.init(testing.io, testing.allocator, &env, .{});
+        var writer: std.Io.Writer.Allocating = .init(testing.allocator);
+        defer writer.deinit();
+        defer vx.deinit(testing.allocator, &writer.writer);
+        var loop: Loop(Event) = .init(testing.io, &tty, &vx);
+        var parser: Parser = .{ .cursor_position_requests = &vx.cursor_position_requests };
+        var cache: GraphemeCache = .{};
+        try vx.enterAltScreen(&writer.writer);
+        try vx.queryTerminalSendAtStartup(&writer.writer, case.columns);
+        try testing.expectEqual(builtin.os.tag != .windows and case.columns >= 9, std.mem.indexOf(u8, writer.written(), "बा") != null);
+        try testing.expectEqual(2, std.mem.count(u8, writer.written(), "\x1b[6n"));
+        vx.cursor_position_requests.last_request_at = vx.cursor_position_requests.last_request_at.subDuration(.fromMilliseconds(1500));
+        for ([_][]const u8{ case.mode, case.first, case.second, "\x1b[?62;22c" }) |input| {
+            if (input.len != 0) try feedForTest(&loop, &vx, &parser, &cache, Event, input);
+        }
+        try testing.expectEqual(case.width, vaxis.gwidth.gwidth("बाद", vx.caps.unicode));
+        try testing.expectEqual(vx.screen.width_method, vx.caps.unicode);
+        try testing.expectEqual(case.scaled, vx.caps.scaled_text);
+        try testing.expectEqual(case.explicit, vx.caps.explicit_width);
+        try testing.expectEqual(0, vx.cursor_position_requests.pending());
+        if (case.width == 3) {
+            try vx.queryTerminalSend(&writer.writer);
+            for ([_][]const u8{ case.mode, "\x1b[1;1R", "\x1b[1;1R", "\x1b[?62;22c" }) |input|
+                try feedForTest(&loop, &vx, &parser, &cache, Event, input);
+            try testing.expectEqual(3, vaxis.gwidth.gwidth("बाद", vx.screen.width_method));
+        }
+        try testing.expectEqual(@as(?Event, null), try loop.tryEvent());
+    }
 }

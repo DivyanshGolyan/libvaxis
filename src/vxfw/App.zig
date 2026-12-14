@@ -193,7 +193,8 @@ fn runLoop(self: *App, widget: vxfw.Widget, opts: Options) anyerror!void {
     loop.postEvent(.focus_in) catch |err| return self.inputQueueError(err);
 
     vx.enterAltScreen(tty.writer()) catch |err| return self.terminalWriteError(err);
-    vx.queryTerminal(tty.writer(), .fromSeconds(1)) catch |err| return self.terminalWriteError(err);
+    const blank_columns = if (tty.getWinsize()) |ws| ws.cols else |_| 0;
+    vx.queryTerminalAtStartup(tty.writer(), .fromSeconds(1), blank_columns) catch |err| return self.terminalWriteError(err);
     if (vx.state.kitty_keyboard and vx.opts.kitty_keyboard_flags.disambiguate and vx.opts.kitty_keyboard_flags.report_all_as_ctl_seqs) loop.setDisambiguatedInput();
     if (self.clipboard != null and @import("builtin").os.tag != .windows) try self.clipboardOutput("\x1b[?5522$p");
     vx.setBracketedPaste(tty.writer(), true) catch |err| return self.terminalWriteError(err);
