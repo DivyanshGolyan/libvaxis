@@ -80,6 +80,7 @@ query_futex: atomic.Value(u32) = atomic.Value(u32).init(0),
 /// closing it (finishQueries), which run on different threads: the reader
 /// thread closes it on DA1, the queryTerminal caller on timeout.
 query_mutex: std.Io.Mutex = .init,
+probe_devanagari: bool = false,
 
 /// If Queries were sent, we set this to false. We reset to true when all queries are complete, by
 /// calling finishQueries.
@@ -296,7 +297,13 @@ pub fn exitAltScreen(self: *Vaxis, tty: *std.Io.Writer) !void {
 /// This call will block until Vaxis.query_futex is woken up, or the timeout.
 /// Event loops can wake up this futex when cap_da1 is received
 pub fn queryTerminal(self: *Vaxis, tty: *std.Io.Writer, timeout: std.Io.Duration) !void {
-    try self.queryTerminalSend(tty);
+    try self.queryTerminalAtStartup(tty, timeout, 0);
+}
+
+/// Supply the usable width of a blank alternate screen before the first frame.
+/// Zero keeps discovery to the regular OSC probes.
+pub fn queryTerminalAtStartup(self: *Vaxis, tty: *std.Io.Writer, timeout: std.Io.Duration, blank_columns: u16) !void {
+    try self.queryTerminalSendAtStartup(tty, blank_columns);
     const waited = std.Io.futexWaitTimeout(
         self.io,
         u32,
@@ -344,13 +351,14 @@ fn applyProbeColumns(vx: *Vaxis, cols: [CursorPositionRequests.probe_count]?u16)
         vx.screen.width_method = .unicode;
     }
     const column = cols[1] orelse return;
-    if (vx.state.alt_screen and (column == 6 or column == 8) and cols[0] == 0 and
-        vx.cursor_position_requests.unicode_active and vx.caps.unicode == .unicode and !vx.caps.explicit_width)
+    if (vx.probe_devanagari and column >= 5 and column <= 8 and cols[0] == 0 and
+        vx.cursor_position_requests.unicode_active and !vx.caps.explicit_width)
     {
-        vx.caps.unicode = .unicode_wide_devanagari;
+        vx.caps.unicode = if (column == 6 or column == 8) .unicode_wide_devanagari else .unicode;
         vx.screen.width_method = vx.caps.unicode;
     }
-    if (if (vx.state.alt_screen) column == 7 or column == 8 else column == 2) {
+    const scaled = if (vx.probe_devanagari) column == 7 or column == 8 else column == 2;
+    if (scaled) {
         log.info("scaled text capability detected", .{});
         vx.caps.scaled_text = true;
     }
@@ -360,6 +368,12 @@ fn applyProbeColumns(vx: *Vaxis, cols: [CursorPositionRequests.probe_count]?u16)
 /// is only for use with a custom main loop. Call Vaxis.queryTerminal() if
 /// you are using Loop.run()
 pub fn queryTerminalSend(vx: *Vaxis, tty: *std.Io.Writer) !void {
+    try vx.queryTerminalSendAtStartup(tty, 0);
+}
+
+/// Nonblocking form of queryTerminalAtStartup for custom event loops.
+pub fn queryTerminalSendAtStartup(vx: *Vaxis, tty: *std.Io.Writer, blank_columns: u16) !void {
+    const measure = builtin.os.tag != .windows and vx.state.alt_screen and blank_columns >= 9;
     // Register the two probe reports as cursor position requests, so the parser
     // claims them as probe answers rather than delivering them as reports or
     // legacy F3 keypresses. Capability probes use CPR too, so this fails while
@@ -369,6 +383,7 @@ pub fn queryTerminalSend(vx: *Vaxis, tty: *std.Io.Writer) !void {
         vx.query_mutex.lockUncancelable(vx.io);
         defer vx.query_mutex.unlock(vx.io);
         try vx.cursor_position_requests.openProbes();
+        vx.probe_devanagari = measure;
         vx.queries_done.store(false, .unordered);
     }
     errdefer vx.finishQueries();
@@ -402,7 +417,7 @@ pub fn queryTerminalSend(vx: *Vaxis, tty: *std.Io.Writer) !void {
         ctlseqs.explicit_width_query ++
         ctlseqs.cursor_position_request);
     const scaled = ctlseqs.scaled_text_query ++ ctlseqs.multi_cursor_query;
-    if (vx.state.alt_screen) {
+    if (measure) {
         try tty.writeAll("\x1b[1;5H" ++ scaled ++ "\x1b[8mबा\x1b[28m" ++ ctlseqs.cursor_position_request ++ "\x1b[1;5H    " ++ ctlseqs.home);
     } else {
         try tty.writeAll(ctlseqs.home ++ scaled ++ ctlseqs.cursor_position_request);
@@ -2233,4 +2248,16 @@ test "resetTerminalBackgroundColor retries a failed reset and avoids a second re
     try vx.resetTerminalBackgroundColor(&writer.writer);
     try vx.resetState(&writer.writer);
     try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, writer.written(), ctlseqs.osc11_reset));
+}
+
+test "ordinary alternate screen queries leave existing text alone" {
+    var env = try std.testing.environ.createMap(std.testing.allocator);
+    defer env.deinit();
+    var vx = try Vaxis.init(std.testing.io, std.testing.allocator, &env, .{});
+    var writer: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer writer.deinit();
+    defer vx.deinit(std.testing.allocator, &writer.writer);
+    try vx.enterAltScreen(&writer.writer);
+    try vx.queryTerminalSend(&writer.writer);
+    try std.testing.expect(std.mem.indexOf(u8, writer.written(), "बा") == null);
 }
