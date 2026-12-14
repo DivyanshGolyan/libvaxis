@@ -8,6 +8,8 @@ pub const Method = enum {
     unicode,
     wcwidth,
     no_zwj,
+    /// A second spacing codepoint makes a Devanagari cluster two cells wide.
+    unicode_wide_devanagari,
 };
 
 /// Return the longest whole-grapheme prefix that fits on one line and its
@@ -105,7 +107,7 @@ fn wideWidth(str: []const u8, method: Method) usize {
     } else return str.len;
 
     switch (method) {
-        .unicode => {
+        .unicode, .unicode_wide_devanagari => {
             var total: usize = 0;
             var grapheme_iter = uucode.grapheme.utf8Iterator(str);
 
@@ -115,6 +117,7 @@ fn wideWidth(str: []const u8, method: Method) usize {
                 // Calculate grapheme width
                 var g_iter = uucode.utf8.Iterator.init(grapheme_bytes);
                 var width: i16 = 0;
+                var devanagari_base = false;
                 var has_emoji_vs: bool = false;
                 var has_text_vs: bool = false;
                 var has_emoji_presentation: bool = false;
@@ -146,6 +149,10 @@ fn wideWidth(str: []const u8, method: Method) usize {
                     const eaw = uucode.get(.east_asian_width, cp);
                     const w = eawToWidth(cp, eaw);
                     // Take max of non-zero widths
+                    if (method == .unicode_wide_devanagari and cp >= 0x0900 and cp <= 0x097f and w > 0) {
+                        if (devanagari_base) width = 2;
+                        devanagari_base = true;
+                    }
                     if (w > 0 and w > width) width = w;
                 }
 
@@ -349,4 +356,17 @@ test "truncate and ClipIterator count a single cluster beyond the public width s
         try testing.expectEqual(@as(?ClipIterator.Item, null), exact.next());
         try testing.expectEqual(@as(u16, 65_535), gwidth(text, method));
     }
+}
+
+test "wide Devanagari keeps Unicode widths outside the measured clusters" {
+    const method = Method.unicode_wide_devanagari;
+    for ([_][]const u8{ "बा", "कि", "हो", "क्ष", "क्षा", "त्रि" }) |cluster| {
+        try testing.expectEqual(2, gwidth(cluster, method));
+        try testing.expectEqual(1, gwidth(cluster, .unicode));
+    }
+    for ([_][]const u8{ "ASCII", "कर", "कू", "शुरू", "e\u{301}", "中", "👩‍💻", "👍🏽", "🇫🇷", "কা", "கா", "مَ", "Aा" }) |text| {
+        try testing.expectEqual(gwidth(text, .unicode), gwidth(text, method));
+    }
+    try testing.expectEqualStrings("बा", truncate("बाद", 2, method).text);
+    try testing.expectEqualStrings("बाद", truncate("बाद", 2, .unicode).text);
 }
