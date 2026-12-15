@@ -15,6 +15,7 @@ const InputEvent = union(enum) {
     focus_in,
     focus_out,
     paste_start,
+    paste_chunk: []const u8,
     paste_end,
     paste: []const u8,
     clipboard_protocol: bool,
@@ -45,10 +46,11 @@ clipboard: ?Clipboard = null,
 // This tracks only committed focus and terminal blur. It does not validate a
 // widget removed by an event callback before the next committed layout.
 paste_focus: PasteFocus = .idle,
+paste_chunk: ?struct { bytes: []const u8, offset: usize = 0 } = null,
 
 const PasteFocus = union(enum) {
     idle,
-    active: Widget,
+    active: struct { widget: Widget, batch: bool = false },
     draining,
 };
 
@@ -171,6 +173,7 @@ fn runLoop(self: *App, widget: vxfw.Widget, opts: Options) anyerror!void {
     const vx = &self.vx;
 
     var loop: EventLoop = .init(self.io, tty, vx);
+    loop.paste_chunks = self.allocator;
     if (opts.wake) |wake| loop.queue.activity = &wake.signal.activity;
     try loop.start();
     if (opts.clipboard) |options| self.clipboard = .init(options);
@@ -250,7 +253,7 @@ fn runLoop(self: *App, widget: vxfw.Widget, opts: Options) anyerror!void {
 
     while (true) {
         const notified = if (opts.wake) |wake|
-            try wake.signal.wait(&loop, self.waitTimeout(if (ctx.redraw) next_frame else null))
+            if (self.paste_chunk != null) wake.signal.pending.swap(false, .acq_rel) else try wake.signal.wait(&loop, self.waitTimeout(if (ctx.redraw) next_frame else null))
         else blk: {
             const now = std.Io.Timestamp.now(self.io, .awake);
             const duration = now.durationTo(next_frame);
@@ -345,8 +348,32 @@ fn updateFocusPath(self: *App, handler: *FocusHandler, surface: vxfw.Surface) Al
 }
 
 fn pasteFocusChanged(self: *App, focused: Widget) void {
-    if (self.paste_focus == .active and !self.paste_focus.active.eql(focused))
+    if (self.paste_focus == .active and !self.paste_focus.active.widget.eql(focused))
         self.paste_focus = .draining;
+}
+
+fn releaseChunk(self: *App) void {
+    const chunk = self.paste_chunk orelse return;
+    self.allocator.free(chunk.bytes);
+    self.paste_chunk = null;
+}
+
+fn nextInput(self: *App, loop: *EventLoop) !?InputEvent {
+    if (self.paste_chunk == null) {
+        const event = try loop.tryEvent() orelse return null;
+        if (event != .paste_chunk) return event;
+        self.paste_chunk = .{ .bytes = event.paste_chunk };
+    }
+    const chunk = &self.paste_chunk.?;
+    const text = chunk.bytes[chunk.offset..];
+    if (self.paste_focus != .active or self.paste_focus.active.batch) {
+        chunk.offset = chunk.bytes.len;
+        return .{ .key_press = .{ .codepoint = vaxis.Key.multicodepoint, .text = text } };
+    }
+    var parser: vaxis.Parser = .{};
+    const result = try parser.parse(text, null);
+    chunk.offset += result.n;
+    return .{ .key_press = result.event.?.key_press };
 }
 
 fn dispatchEvents(
@@ -359,7 +386,7 @@ fn dispatchEvents(
     // Bound the batch so continuously arriving input cannot starve frames
     // or timers. tryEvent releases the queue mutex before handlers run.
     for (0..loop.queue.buf.len) |_| {
-        const event = (loop.tryEvent() catch |err| switch (err) {
+        const event = (self.nextInput(loop) catch |err| switch (err) {
             error.EndOfStream => {
                 self.terminal_disconnected = true;
                 ctx.quit = true;
@@ -368,16 +395,21 @@ fn dispatchEvents(
             else => return err,
         }) orelse break;
         defer resetEventState(ctx);
+        defer if (self.paste_chunk) |chunk| {
+            if (chunk.offset == chunk.bytes.len) self.releaseChunk();
+        };
         if (self.paste_focus == .draining and switch (event) {
             .key_press, .key_release, .paste_start => true,
             else => false,
         }) continue;
         switch (event) {
             .paste_start => {
-                if (self.paste_focus == .idle) self.paste_focus = .{ .active = focus_handler.focused_widget };
+                if (self.paste_focus == .idle) self.paste_focus = .{ .active = .{ .widget = focus_handler.focused_widget } };
                 try focus_handler.handleEvent(ctx, .paste_start);
+                self.paste_focus.active.batch = ctx.batch_paste;
                 try self.handleCommand(&ctx.cmds);
             },
+            .paste_chunk => unreachable,
             .paste_end => {
                 const draining = self.paste_focus == .draining;
                 self.paste_focus = .idle;
@@ -548,8 +580,9 @@ fn clipboardOutput(self: *App, bytes: []const u8) anyerror!void {
 }
 
 fn discardEvents(self: *App, loop: *EventLoop) void {
+    self.releaseChunk();
     while (loop.tryEvent() catch null) |event| switch (event) {
-        .osc_5522, .paste => |payload| self.allocator.free(payload),
+        .osc_5522, .paste, .paste_chunk => |payload| self.allocator.free(payload),
         else => {},
     };
 }
@@ -611,6 +644,7 @@ fn clearCommands(self: *App, cmds: *vxfw.CommandList) void {
 
 fn resetEventState(ctx: *vxfw.EventContext) void {
     ctx.consume_event = false;
+    ctx.batch_paste = false;
     ctx.phase = .capturing;
 }
 
@@ -2403,6 +2437,41 @@ test "paste focus custody: committed focus and window blur drain until the end m
             if (case == .new_focus) try testing.expectEqual(@as(u21, 'x'), second.last_key) else if (case != .missing_after_frame) try testing.expectEqual(@as(u21, 'x'), first.last_key);
         }
     }
+}
+
+test "paste replay yields at the event budget and drains the pending suffix before the next key" {
+    const testing = std.testing;
+    var app: App = .{ .io = testing.io, .allocator = testing.allocator, .tty = undefined, .vx = undefined, .timers = .empty, .wants_focus = null };
+    var root: PasteFocusProbe.Node = .{};
+    var second: PasteFocusProbe.Node = .{};
+    var focus = FocusHandler.init(testing.allocator, root.widget());
+    defer focus.deinit(testing.allocator);
+    try focus.update(testing.allocator, .empty(root.widget()));
+    var mouse = MouseHandler.init(root.widget());
+    defer mouse.deinit(testing.allocator);
+    var ctx: vxfw.EventContext = .{ .io = testing.io, .alloc = testing.allocator, .cmds = .empty };
+    defer ctx.cmds.deinit(testing.allocator);
+    var loop: EventLoop = .init(testing.io, &app.tty, &app.vx);
+    defer app.discardEvents(&loop);
+    try loop.postEvent(.paste_start);
+    const chunk = try testing.allocator.alloc(u8, 1024);
+    @memset(chunk, 'p');
+    try loop.postEvent(.{ .paste_chunk = chunk });
+    try loop.postEvent(.paste_end);
+    try loop.postEvent(.{ .key_press = .{ .codepoint = 'z', .text = "z" } });
+    try app.dispatchEvents(&loop, &ctx, &mouse, &focus);
+    try testing.expectEqual(loop.queue.buf.len - 1, root.keys);
+    try ctx.requestFocus(second.widget());
+    try app.handleCommand(&ctx.cmds);
+    try app.updateFocus(&ctx, &focus);
+    var surface: vxfw.Surface = .empty(root.widget());
+    var children = [_]vxfw.SubSurface{.{ .origin = .{ .row = 0, .col = 0 }, .surface = .empty(second.widget()) }};
+    surface.children = &children;
+    try focus.update(testing.allocator, surface);
+    try app.dispatchEvents(&loop, &ctx, &mouse, &focus);
+    try testing.expectEqual(1, root.ends);
+    try testing.expectEqual(1, second.keys);
+    try testing.expectEqual('z', second.last_key);
 }
 
 test "paste focus custody: root end callback errors propagate while draining" {

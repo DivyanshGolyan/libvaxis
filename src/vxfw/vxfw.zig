@@ -113,6 +113,10 @@ pub const EventContext = struct {
 
     /// The event was handled, do not pass it on
     consume_event: bool = false,
+    /// Set during paste_start to receive bracketed paste text (including CR,
+    /// LF and tab) in borrowed multicodepoint key presses. Other controls and
+    /// paste boundaries remain individual events.
+    batch_paste: bool = false,
     /// Tells the event loop to redraw the UI
     redraw: bool = true,
     /// This event belongs to a surface-owned left-button drag.

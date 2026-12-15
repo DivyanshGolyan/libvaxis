@@ -993,6 +993,31 @@ test "insertion repairs the caret as a scan from byte 0 would, typed or pasted, 
     }
 }
 
+test "one feed and every split across a paste agree on text, refusal and caret before a suffix" {
+    for ([_][]const u8{ "hello\r\n🇫🇷", "🧑\u{200d}🌾", "e\u{301}\xff", "line\n\u{301}", "abcdefghijklmno", "a\r\r\nb\tc", "end\xf0\x9f" }) |input| {
+        for ([_]usize{ 10, 18, 32 }) |capacity| {
+            var expected: [32]u8 = undefined;
+            var reference = T.init(expected[0..capacity]);
+            _ = reference.setText("a🇫🇷z", 1);
+            _ = reference.apply(.beginPaste);
+            for (input) |*byte| _ = reference.apply(.{ .feedPaste = byte[0..1] });
+            const end = reference.apply(.{ .endPaste = .marker });
+            for (0..input.len + 1) |split| {
+                errdefer std.debug.print("input={any} split={d} capacity={d}\n", .{ input, split, capacity });
+                var storage: [32]u8 = undefined;
+                var area = T.init(storage[0..capacity]);
+                _ = area.setText("a🇫🇷z", 1);
+                _ = area.apply(.beginPaste);
+                _ = area.apply(.{ .feedPaste = input[0..split] });
+                _ = area.apply(.{ .feedPaste = input[split..] });
+                try testing.expectEqualDeep(end.paste, area.apply(.{ .endPaste = .marker }).paste);
+                try testing.expectEqualStrings(reference.text(), area.text());
+                try testing.expectEqual(reference.byteOffsetToCursor(), area.byteOffsetToCursor());
+            }
+        }
+    }
+}
+
 test "a paste segments only near its insertion point, at the end or in the middle" {
     const storage = try testing.allocator.alloc(u8, 64 * 1024);
     defer testing.allocator.free(storage);

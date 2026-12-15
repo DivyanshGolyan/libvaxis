@@ -5,7 +5,9 @@ import errno
 import fcntl
 import os
 import pty
+import re
 import selectors
+import select
 import signal
 import struct
 import subprocess
@@ -27,7 +29,8 @@ IN_HANDLER = b"fixture:in-handler\n"
 
 
 class Session:
-    def __init__(self, wake=False, paste=False):
+    def __init__(self, wake=False, paste=False, batch=False):
+        self.batch = batch
         self.wake = wake
         self.paste = paste
         self.master, self.slave = pty.openpty()
@@ -54,7 +57,7 @@ class Session:
         self.child = subprocess.Popen(
             [FIXTURE], stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
             stderr=subprocess.PIPE, preexec_fn=acquire_terminal,
-            env={**os.environ, "TERM": "xterm", **({"VAXIS_TEST_WAKE": "1"} if self.wake else {}), **({"VAXIS_TEST_PASTE": "1"} if self.paste else {})},
+            env={**os.environ, "TERM": "xterm", **({"VAXIS_TEST_WAKE": "1"} if self.wake else {}), **({"VAXIS_TEST_BATCH": "1"} if self.batch else {}), **({"VAXIS_TEST_PASTE": "1"} if self.paste else {})},
         )
         self.selector.register(self.master, selectors.EVENT_READ, "terminal")
         self.selector.register(self.child.stderr, selectors.EVENT_READ, "stderr")
@@ -102,7 +105,7 @@ class AppPtyTests(unittest.TestCase):
     wake = False
 
     def setUp(self):
-        self.session = Session(wake=self.wake, paste=self._testMethodName.startswith("test_paste_"))
+        self.session = Session(wake=self.wake, paste=self._testMethodName.startswith("test_paste_"), batch=self._testMethodName.startswith("test_paste_batch_"))
         self.addCleanup(self.session.close)
         self.original_termios = termios.tcgetattr(self.session.slave)
         self.session.start()
@@ -201,7 +204,7 @@ class AppPtyTests(unittest.TestCase):
         self.session.child.stdin.flush()
         self.assert_result(b"TerminalDisconnected")
 
-    def test_paste_blur_drains_shortcut_until_end(self):
+    def test_paste_batch_blur_drains_shortcut_until_end(self):
         self.finish_startup()
         os.write(self.session.master, b"\x1b[200~a\x1b[O\x03\x1b[201~")
         self.session.wait_for("stderr", b"fixture:paste-end:a\n")
@@ -213,6 +216,27 @@ class AppPtyTests(unittest.TestCase):
         self.assertEqual(output.count(b"fixture:paste-start\n"), 1)
         self.assertEqual(output.count(b"fixture:paste-end:"), 1)
 
+    def test_paste_batch_across_reads_and_queue_capacity(self):
+        self.finish_startup()
+        line = "- **word**\t漢🙂é\r\n".encode()
+        text = line * 450
+        master = self.session.master
+        pending = b"\x1b[200~" + text + b"\x1b[201~q"
+        os.set_blocking(master, False)
+        while pending:
+            readable, writable, _ = select.select([master], [master], [], max(0, self.session.deadline - time.monotonic()))
+            self.assertTrue(readable or writable, "paste stalled")
+            if readable:
+                self.session.output["terminal"].extend(os.read(master, 65536))
+            if writable:
+                pending = pending[os.write(master, pending[:1024]):]
+        os.set_blocking(master, True)
+        self.assert_result(b"ok", check_termios=True)
+        output = self.session.output["stderr"]
+        count = int(re.search(rb"fixture:paste-keys:(\d+)", output)[1])
+        self.assertLess(count, len(text) // 8)
+        self.assertIn(b"fixture:paste-end:" + text.replace(b"\r\n", b"\n") + b"\n", output)
+
     def test_paste_multiline_remains_on_textarea(self):
         self.finish_startup()
         os.write(self.session.master, b"\x1b[200~hello\r\nworld\x1b[201~")
@@ -222,6 +246,7 @@ class AppPtyTests(unittest.TestCase):
         output = self.session.output["stderr"]
         self.assertEqual(output.count(b"fixture:paste-start\n"), 1)
         self.assertEqual(output.count(b"fixture:paste-end:"), 1)
+        self.assertIn(b"fixture:paste-keys:12\n", output)
 
     def test_clean_exit_restores_termios(self):
         self.finish_startup()
