@@ -28,6 +28,22 @@ pub const Character = struct {
     /// included in libvaxis. If width is 0, libvaxis will measure the glyph at
     /// render time
     width: u8 = 1,
+    tab_index: u32 = no_tab,
+
+    const no_tab = std.math.maxInt(u32);
+
+    pub fn tab(byte: *const [1]u8, buffer: ?[]const u8) Character {
+        const bytes = buffer orelse return .{};
+        const index = @intFromPtr(byte) -% @intFromPtr(bytes.ptr);
+        if (index >= bytes.len or index >= no_tab) return .{};
+        return .{ .tab_index = @intCast(index) };
+    }
+
+    /// Return the input byte of an expanded tab when given the original print buffer.
+    pub fn source(self: Character, buffer: []const u8) []const u8 {
+        if (self.tab_index != no_tab and self.tab_index < buffer.len and buffer[self.tab_index] == '\t') return buffer[self.tab_index..][0..1];
+        return self.grapheme;
+    }
 };
 
 pub const CursorShape = enum {

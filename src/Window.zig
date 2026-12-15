@@ -273,6 +273,9 @@ pub fn setCursorShape(self: Window, shape: Cell.CursorShape) void {
 
 /// Options to use when printing Segments to a window
 pub const PrintOptions = struct {
+    /// Map word-wrapped tab cells back to this text through Character.source.
+    /// Only offsets below maxInt(u32) are recorded.
+    source: ?[]const u8 = null,
     /// vertical offset to start printing at
     row_offset: u16 = 0,
     /// horizontal offset to start printing at
@@ -300,8 +303,8 @@ pub const PrintResult = struct {
     overflow: bool,
 };
 
-/// prints segments to the window. returns true if the text overflowed with the
-/// given wrap strategy and size.
+/// Print borrowed segments. Keep their text (including spaces) and links
+/// alive while the window uses the cells.
 pub fn print(self: Window, segments: []const Segment, opts: PrintOptions) PrintResult {
     if (self.width == 0 or opts.row_offset >= self.height) return .{
         .row = @min(opts.row_offset, self.height),
@@ -388,27 +391,28 @@ pub fn print(self: Window, segments: []const Segment, opts: PrintOptions) PrintR
                             break :outer;
                         }
                         switch (token) {
-                            .whitespace => |len| {
+                            .whitespace => |spaces| {
                                 in_word = false;
                                 if (soft_wrapped) continue;
-                                for (0..len) |_| {
-                                    if (col >= self.width) {
+                                for (spaces, 0..) |byte, i| {
+                                    const src = spaces[i..][0..1];
+                                    const width: u32 = if (byte == '\t') 8 else 1;
+                                    const count = @min(width, self.width -| col);
+                                    if (opts.commit) {
+                                        const char: Cell.Character = if (byte == '\t') .tab(src, opts.source) else .{ .grapheme = src };
+                                        for (0..count) |j| self.writeCell(@intCast(col + j), @intCast(row), .{
+                                            .char = char,
+                                            .style = segment.style,
+                                            .link = segment.link,
+                                        });
+                                    }
+                                    col += count;
+                                    if (count < width) {
                                         col = 0;
                                         row += 1;
                                         soft_wrapped = true;
                                         break;
                                     }
-                                    if (opts.commit) {
-                                        self.writeCell(@intCast(col), @intCast(row), .{
-                                            .char = .{
-                                                .grapheme = " ",
-                                                .width = 1,
-                                            },
-                                            .style = segment.style,
-                                            .link = segment.link,
-                                        });
-                                    }
-                                    col += 1;
                                 }
                             },
                             .word => |word| {
@@ -907,37 +911,17 @@ const WhitespaceTokenizer = struct {
     index: usize = 0,
 
     const Token = union(enum) {
-        // the length of whitespace. Tab = 8
-        whitespace: usize,
+        whitespace: []const u8,
         word: []const u8,
     };
 
     fn next(self: *WhitespaceTokenizer) ?Token {
         if (self.index >= self.buf.len) return null;
-        const Mode = enum {
-            whitespace,
-            word,
-        };
-        const first = self.buf[self.index];
-        const mode: Mode = if (first == ' ' or first == '\t') .whitespace else .word;
-        switch (mode) {
-            .whitespace => {
-                var len: usize = 0;
-                while (self.index < self.buf.len) : (self.index += 1) {
-                    switch (self.buf[self.index]) {
-                        ' ' => len += 1,
-                        '\t' => len += 8,
-                        else => break,
-                    }
-                }
-                return .{ .whitespace = len };
-            },
-            .word => {
-                const start = self.index;
-                self.index += wordLen(self.buf[start..]);
-                return .{ .word = self.buf[start..self.index] };
-            },
-        }
+        const start = self.index;
+        while (self.index < self.buf.len and (self.buf[self.index] == ' ' or self.buf[self.index] == '\t')) self.index += 1;
+        if (self.index != start) return .{ .whitespace = self.buf[start..self.index] };
+        self.index += wordLen(self.buf[start..]);
+        return .{ .word = self.buf[start..self.index] };
     }
 };
 
@@ -1078,4 +1062,47 @@ test "print: coordinate boundaries on empty windows" {
 
 test "refAllDecls" {
     std.testing.refAllDecls(@This());
+}
+
+test "word wrapping borrows each printed space from its source, including across segments" {
+    const testing = std.testing;
+    var screen = try Screen.init(testing.allocator, .{ .cols = 12, .rows = 2, .x_pixel = 0, .y_pixel = 0 });
+    defer screen.deinit(testing.allocator);
+    const win: Window = .{ .width = 12, .height = 2, .screen = &screen, .x_off = 0, .y_off = 0, .parent_x_off = 0, .parent_y_off = 0 };
+    var text = " a  b\n \t c ".*;
+    const segments = [_]Segment{ .{ .text = text[0..3] }, .{ .text = text[3..], .style = .{ .bold = true }, .link = .{ .uri = "https://example.org" } } };
+    const measured = win.print(&segments, .{ .wrap = .word, .commit = false, .source = &text });
+    try testing.expectEqual(measured, win.print(&segments, .{ .wrap = .word, .source = &text }));
+    const gap = screen.readCell(5, 0).?.char.source(&text);
+    try testing.expect(@intFromPtr(gap.ptr) -% @intFromPtr(&text) >= text.len);
+    for (0..5) |x| try testing.expect(&text[x] == &screen.readCell(@intCast(x), 0).?.char.grapheme[0]);
+    for (0..12) |x| {
+        const cell = screen.readCell(@intCast(x), 1).?;
+        try testing.expectEqualStrings(if (x == 10) "c" else " ", cell.char.grapheme);
+        try testing.expect(cell.style.bold);
+        try testing.expectEqualStrings("https://example.org", cell.link.uri);
+        const index: usize = if (x == 0) 6 else if (x < 9) 7 else x - 1;
+        try testing.expect(&text[index] == &cell.char.source(&text)[0]);
+    }
+}
+
+test "a clipped tab maps only its visible spaces and never borrows from another buffer" {
+    const testing = std.testing;
+    var screen = try Screen.init(testing.allocator, .{ .cols = 6, .rows = 2, .x_pixel = 0, .y_pixel = 0 });
+    defer screen.deinit(testing.allocator);
+    const win: Window = .{ .width = 6, .height = 2, .screen = &screen, .x_off = 0, .y_off = 0, .parent_x_off = 0, .parent_y_off = 0 };
+    const text = "A\t B";
+    for ([_]?[]const u8{ text, null, "other" }, 0..) |source, i| {
+        screen.clear();
+        const result = win.print(&.{.{ .text = text }}, .{ .wrap = .word, .source = source });
+        try testing.expectEqual(PrintResult{ .row = 1, .col = 1, .overflow = false }, result);
+        for (1..6) |x| {
+            const char = screen.readCell(@intCast(x), 0).?.char;
+            try testing.expectEqualStrings(" ", char.grapheme);
+            try testing.expectEqualStrings(" ", char.source("other"));
+            try testing.expectEqualStrings(if (i == 0) "\t" else " ", char.source(text));
+        }
+        try testing.expectEqualStrings("B", screen.readCell(0, 1).?.char.source(text));
+        try testing.expectEqualStrings(" ", screen.readCell(1, 1).?.char.source(text));
+    }
 }
