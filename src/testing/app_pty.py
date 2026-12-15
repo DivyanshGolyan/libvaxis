@@ -204,6 +204,22 @@ class AppPtyTests(unittest.TestCase):
         self.session.child.stdin.flush()
         self.assert_result(b"TerminalDisconnected")
 
+    def test_paste_before_first_frame_progresses_without_more_input(self):
+        os.write(self.session.master, b"\x1b[200~" + DA1)
+        self.session.wait_for("stderr", b"fixture:paste-start\n")
+        self.session.wait_for("terminal", b"\x1b[?25l")
+        os.write(self.session.master, b"text\x1b[201~q")
+        self.assert_result(b"ok", check_termios=True)
+        self.assertIn(b"fixture:paste-end:text\n", self.session.output["stderr"])
+
+    def test_paste_batch_before_first_frame_reaches_initial_editor(self):
+        os.write(self.session.master, b"\x1b[200~early" + DA1)
+        self.session.wait_for("stderr", b"fixture:paste-start\n")
+        self.session.wait_for("terminal", b"\x1b[?25l")
+        os.write(self.session.master, b"later\x1b[201~q")
+        self.assert_result(b"ok", check_termios=True)
+        self.assertIn(b"fixture:paste-end:earlylater\n", self.session.output["stderr"])
+
     def test_paste_batch_blur_drains_shortcut_until_end(self):
         self.finish_startup()
         os.write(self.session.master, b"\x1b[200~a\x1b[O\x03\x1b[201~")
