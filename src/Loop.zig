@@ -24,6 +24,9 @@ pub fn Loop(comptime T: type) type {
         thread: ?std.Io.Future(void) = null,
         // Queued key text must outlive the input task, including on failure.
         cache: GraphemeCache = .{},
+        /// With paste_chunk in T, enable owned runs of bracketed paste text.
+        /// The receiver frees each slice with this allocator.
+        paste_chunks: ?std.mem.Allocator = null,
         resize_handler_installed: bool = false,
         disambiguated_input: std.atomic.Value(bool) = .init(false),
 
@@ -179,6 +182,7 @@ pub fn Loop(comptime T: type) type {
                 .windows => try self.runWindows(self.tty, paste_allocator),
                 else => {
                     var clipboard_supported = false;
+                    var pasting = false;
                     var osc_5522: Parser.Osc5522 = .{};
                     if (@hasField(Event, "osc_5522")) parser.osc_5522 = &osc_5522;
 
@@ -208,9 +212,22 @@ pub fn Loop(comptime T: type) type {
                         const n = read_start + bytes_read;
                         var seq_start: usize = 0;
                         while (seq_start < n) {
+                            if (@hasField(T, "paste_chunk") and pasting and !osc_5522.inProgress()) {
+                                if (self.paste_chunks) |allocator| {
+                                    const text = Parser.pasteText(buf[seq_start..n]);
+                                    if (text.len != 0) {
+                                        const owned = try allocator.dupe(u8, text);
+                                        errdefer allocator.free(owned);
+                                        try self.postEvent(.{ .paste_chunk = owned });
+                                        seq_start += text.len;
+                                        read_start = 0;
+                                        continue;
+                                    }
+                                }
+                            }
                             if (n - seq_start == 1 and buf[seq_start] == 0x1b and !osc_5522.inProgress()) {
                                 const disambiguated = self.disambiguated_input.load(.acquire);
-                                if (retainEscapePrefix(self.tty.fd.handle, disambiguated, clipboard_supported, PosixPoll{})) {
+                                if ((pasting and self.paste_chunks != null) or retainEscapePrefix(self.tty.fd.handle, disambiguated, clipboard_supported, PosixPoll{})) {
                                     buf[0] = buf[seq_start];
                                     read_start = 1;
                                     continue :read_loop;
@@ -243,6 +260,8 @@ pub fn Loop(comptime T: type) type {
                             seq_start += result.n;
 
                             const event = result.event orelse continue;
+                            if (event == .paste_start) pasting = true;
+                            if (event == .paste_end) pasting = false;
                             if (event == .clipboard_protocol) {
                                 clipboard_supported = parser.osc_5522 != null and event.clipboard_protocol;
                             }

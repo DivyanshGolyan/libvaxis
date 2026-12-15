@@ -402,6 +402,24 @@ fn utf8Start(input: []const u8) Utf8Start {
     return .{ .whole = len };
 }
 
+/// Complete ground-state text keys at the beginning of a bracketed paste
+/// fragment. Leave other controls, escape sequences, malformed input and
+/// any partial UTF-8 scalar to the normal parser.
+pub fn pasteText(input: []const u8) []const u8 {
+    var n: usize = 0;
+    while (n < input.len) {
+        switch (input[n]) {
+            '\r', '\n', '\t', 0x20...0x7e => n += 1,
+            0x80...0xff => switch (utf8Start(input[n..])) {
+                .whole => |len| n += len,
+                else => break,
+            },
+            else => break,
+        }
+    }
+    return input[0..n];
+}
+
 /// Parse ground state
 inline fn parseGround(input: []const u8) !Result {
     std.debug.assert(input.len > 0);
@@ -1504,6 +1522,20 @@ test "parse: VT220 home and end" {
 
         try testing.expectEqual(case.input.len, result.n);
         try testing.expectEqual(expected_event, result.event);
+    }
+}
+
+test "paste runs stop before controls, malformed bytes, partial scalars and escape markers" {
+    const body = "ab\r\n\t漢e\u{301}🤝";
+    for (0..body.len + 1) |end| {
+        var complete = end;
+        while (!std.unicode.utf8ValidateSlice(body[0..complete])) complete -= 1;
+        try std.testing.expectEqualStrings(body[0..complete], pasteText(body[0..end]));
+    }
+    for ([_][]const u8{ "\x03", "\x00", "\x7f", "\x1b[201~z", "\x1b[O", "\xf0\x9f", "\xff" }) |tail| {
+        var buf: [64]u8 = undefined;
+        const bytes = try std.fmt.bufPrint(&buf, "{s}{s}", .{ body, tail });
+        try std.testing.expectEqualStrings(body, pasteText(bytes));
     }
 }
 

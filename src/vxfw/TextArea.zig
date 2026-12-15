@@ -359,13 +359,7 @@ pub fn apply(self: *TextArea, action: Action) Result {
         .feedPaste => |bytes| {
             result.origin = .paste;
             if (self.paste_state == null) return .{ .failure = .paste_not_started, .origin = .paste };
-            for (bytes) |byte| {
-                if (self.paste_state.?.failure != null) break;
-                const after_cr = self.paste_state.?.after_cr;
-                self.paste_state.?.after_cr = byte == '\r';
-                if (byte == '\n' and after_cr) continue;
-                self.insertByte(if (byte == '\r') '\n' else byte, &result);
-            }
+            self.feedPaste(bytes, &result);
         },
         .endPaste => |reason| {
             result.origin = .paste;
@@ -396,6 +390,26 @@ fn feed(self: *TextArea, bytes: []const u8, result: *Result) void {
     if (self.length != old_length and self.cursor < self.length) self.repair();
 }
 
+fn feedPaste(self: *TextArea, bytes: []const u8, result: *Result) void {
+    const state = &self.paste_state.?;
+    if (state.failure != null or bytes.len == 0) return;
+    const suffix_len = state.length - state.cursor;
+    const from = self.length - suffix_len;
+    const reserve = @min(self.buffer.len - self.length, bytes.len + self.partial_length);
+    const suffix = self.buffer[from + reserve ..][0..suffix_len];
+    std.mem.copyBackwards(u8, suffix, self.buffer[from..self.length]);
+    for (bytes) |byte| {
+        const after_cr = state.after_cr;
+        state.after_cr = byte == '\r';
+        if (byte == '\n' and after_cr) continue;
+        self.insertByte(if (byte == '\r') '\n' else byte, result);
+        if (state.failure != null) break;
+    }
+    const to = self.length - suffix_len;
+    if (to != from + reserve) std.mem.copyForwards(u8, self.buffer[to..self.length], suffix);
+    if (suffix_len != 0 and to > from) self.repair();
+}
+
 fn fail(self: *TextArea, failure: Failure, result: *Result) void {
     self.partial_length = 0;
     self.partial_need = 0;
@@ -404,7 +418,6 @@ fn fail(self: *TextArea, failure: Failure, result: *Result) void {
         state.failure = failure;
         if (failure == .capacity or failure == .unrenderable) {
             const added = self.length - state.length;
-            std.mem.copyForwards(u8, self.buffer[state.cursor..][0 .. self.length - state.cursor - added], self.buffer[state.cursor + added .. self.length]);
             self.length = state.length;
             self.cursor = state.cursor;
             if (self.settled >= state.cursor) self.settled = 0;
@@ -443,8 +456,7 @@ fn insertByte(self: *TextArea, byte: u8, result: *Result) void {
         self.fail(.unrenderable, result);
         return;
     }
-    const at_end = insertion == self.length;
-    std.mem.copyBackwards(u8, self.buffer[insertion + scalar.len .. self.length + scalar.len], self.buffer[insertion..self.length]);
+    if (self.paste_state == null) std.mem.copyBackwards(u8, self.buffer[insertion + scalar.len .. self.length + scalar.len], self.buffer[insertion..self.length]);
     @memcpy(self.buffer[insertion..][0..scalar.len], scalar);
     self.length += scalar.len;
     self.cursor = insertion + scalar.len;
@@ -454,8 +466,6 @@ fn insertByte(self: *TextArea, byte: u8, result: *Result) void {
     // Elsewhere the scalar can join what follows, so segment from a boundary
     // before it; a boundary before the insertion point stays one.
     if (self.settled >= insertion) self.settled = 0;
-    // Paste computes its insertion offset independently of the repaired caret.
-    if (!at_end and self.paste_state != null) self.repair();
 }
 
 fn previous(self: *const TextArea, position: usize) usize {
