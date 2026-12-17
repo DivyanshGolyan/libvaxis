@@ -161,7 +161,9 @@ pub fn run(self: *App, widget: vxfw.Widget, opts: Options) anyerror!void {
     };
 }
 
-fn terminalWriteError(self: *App, err: anyerror) anyerror {
+/// Classify a terminal writer failure, including one delivered after run returns.
+/// Set the TTY writer's error before calling this on the app thread.
+pub fn terminalWriteError(self: *App, err: anyerror) anyerror {
     if (!@import("builtin").is_test and @import("builtin").os.tag != .windows and
         err == error.WriteFailed and self.tty.tty_writer.err != null and
         self.tty.tty_writer.err.? == error.InputOutput and self.tty.hungUp())
