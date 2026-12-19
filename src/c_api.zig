@@ -994,7 +994,7 @@ pub fn runtime_queue_refresh(runtime: ?*CRuntime) callconv(.c) void {
 fn caps(c: Vaxis.Capabilities) CCapabilities {
     return .{ .kitty_keyboard = c.kitty_keyboard, .kitty_graphics = c.kitty_graphics, .no_color = c.no_color, .rgb = c.rgb, .sgr_pixels = c.sgr_pixels, .color_scheme_updates = c.color_scheme_updates, .explicit_width = c.explicit_width, .scaled_text = c.scaled_text, .multi_cursor = c.multi_cursor, .unicode_width = switch (c.unicode) {
         .wcwidth => 0,
-        .unicode => 1,
+        .unicode, .unicode_wide_devanagari => 1,
         .no_zwj => 2,
     }, .program_status = c.program_status };
 }

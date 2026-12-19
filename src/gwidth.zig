@@ -8,14 +8,26 @@ pub const Method = enum {
     unicode,
     wcwidth,
     no_zwj,
+    /// A second spacing codepoint makes a Devanagari cluster two cells wide.
+    unicode_wide_devanagari,
 };
+
+/// Return the longest whole-grapheme prefix that fits on one line and its
+/// width in cells. The slice borrows from text. See ClipIterator for the
+/// handling of zero-width graphemes, line breaks and invalid UTF-8.
+pub fn truncate(text: []const u8, limit: usize, method: Method) ClipIterator.Item {
+    var iter = ClipIterator.init(text, limit, method);
+    var end: usize = 0;
+    while (iter.next()) |part| end += part.text.len;
+    return .{ .text = text[0..end], .width = limit - iter.remaining };
+}
 
 /// Traverses the longest single-line prefix that fits in a cell budget.
 /// Zero-width graphemes are included, even when the budget is exhausted.
 /// Invalid UTF-8 follows the same replacement and byte-consumption rules as
 /// the Unicode grapheme iterator; returned slices borrow the original bytes.
 /// A cluster containing a raw CR or LF is excluded, even in malformed input.
-pub const FittingIterator = struct {
+pub const ClipIterator = struct {
     text: []const u8,
     method: Method,
     remaining: usize,
@@ -24,11 +36,11 @@ pub const FittingIterator = struct {
 
     pub const Item = struct { text: []const u8, width: usize };
 
-    pub fn init(text: []const u8, limit: usize, method: Method) FittingIterator {
+    pub fn init(text: []const u8, limit: usize, method: Method) ClipIterator {
         return .{ .text = text, .method = method, .remaining = limit, .inner = uucode.grapheme.utf8Iterator(text) };
     }
 
-    pub fn next(self: *FittingIterator) ?Item {
+    pub fn next(self: *ClipIterator) ?Item {
         if (self.stopped) return null;
         const cluster = self.inner.nextGrapheme() orelse return null;
         const text = self.text[cluster.start..cluster.end];
@@ -89,8 +101,13 @@ pub fn gwidth(str: []const u8, method: Method) u16 {
 }
 
 fn wideWidth(str: []const u8, method: Method) usize {
+    // Each printable ASCII byte is its own grapheme, one column wide, under every method.
+    for (str) |byte| {
+        if (byte < 0x20 or byte >= 0x7f) break;
+    } else return str.len;
+
     switch (method) {
-        .unicode => {
+        .unicode, .unicode_wide_devanagari => {
             var total: usize = 0;
             var grapheme_iter = uucode.grapheme.utf8Iterator(str);
 
@@ -100,6 +117,7 @@ fn wideWidth(str: []const u8, method: Method) usize {
                 // Calculate grapheme width
                 var g_iter = uucode.utf8.Iterator.init(grapheme_bytes);
                 var width: i16 = 0;
+                var devanagari_base = false;
                 var has_emoji_vs: bool = false;
                 var has_text_vs: bool = false;
                 var has_emoji_presentation: bool = false;
@@ -131,6 +149,10 @@ fn wideWidth(str: []const u8, method: Method) usize {
                     const eaw = uucode.get(.east_asian_width, cp);
                     const w = eawToWidth(cp, eaw);
                     // Take max of non-zero widths
+                    if (method == .unicode_wide_devanagari and cp >= 0x0900 and cp <= 0x097f and w > 0) {
+                        if (devanagari_base) width = 2;
+                        devanagari_base = true;
+                    }
                     if (w > 0 and w > width) width = w;
                 }
 
@@ -241,6 +263,15 @@ test "gwidth: base letter with combining mark" {
     try testing.expectEqual(1, gwidth("á", .unicode));
 }
 
+test "gwidth: printable ASCII" {
+    for ([_]Method{ .unicode, .wcwidth, .no_zwj }) |method| {
+        try testing.expectEqual(0, gwidth("", method));
+        try testing.expectEqual(11, gwidth("hello world", method));
+        try testing.expectEqual(2, gwidth("a\tb", method));
+        try testing.expectEqual(2, gwidth("a\x7fb", method));
+    }
+}
+
 test "gwidth: long strings saturate without wrapping" {
     const ascii = try testing.allocator.alloc(u8, 65_537);
     defer testing.allocator.free(ascii);
@@ -260,9 +291,12 @@ test {
     std.testing.refAllDecls(@This());
 }
 
-test "fitting iterator preserves whole graphemes and stops at a line end" {
+test "truncate and ClipIterator preserve whole graphemes and stop at a line end" {
     for ([_]Method{ .unicode, .wcwidth, .no_zwj }) |method| {
         const cases = [_]struct { text: []const u8, limit: usize, want: []const u8 }{
+            .{ .text = "", .limit = 0, .want = "" },
+            .{ .text = "abc", .limit = 0, .want = "" },
+            .{ .text = "abc", .limit = 10, .want = "abc" },
             .{ .text = "a界b", .limit = 2, .want = "a" },
             .{ .text = "a界b", .limit = 3, .want = "a界" },
             .{ .text = "\u{200b}a", .limit = 0, .want = "\u{200b}" },
@@ -274,30 +308,38 @@ test "fitting iterator preserves whole graphemes and stops at a line end" {
             .{ .text = "\xff\xcc\x81x", .limit = 1, .want = "\xff\xcc\x81" },
         };
         for (cases) |case| {
-            var iter = FittingIterator.init(case.text, case.limit, method);
+            var iter = ClipIterator.init(case.text, case.limit, method);
             var len: usize = 0;
             var cells: usize = 0;
             while (iter.next()) |part| {
                 len += part.text.len;
                 cells += part.width;
             }
-            try testing.expectEqualStrings(case.want, case.text[0..len]);
+            const clipped = truncate(case.text, case.limit, method);
+            try testing.expectEqualStrings(case.want, clipped.text);
+            try testing.expectEqualStrings(clipped.text, case.text[0..len]);
+            try testing.expectEqual(cells, clipped.width);
+            if (len != 0) try testing.expect(clipped.text.ptr == case.text.ptr);
             try testing.expect(cells <= case.limit);
-            try testing.expectEqual(@as(?FittingIterator.Item, null), iter.next());
+            try testing.expectEqual(@as(?ClipIterator.Item, null), iter.next());
         }
         const emoji = "👩‍🚀";
         const width = gwidth(emoji, method);
-        var too_small = FittingIterator.init(emoji ++ "x", width - 1, method);
-        try testing.expectEqual(@as(?FittingIterator.Item, null), too_small.next());
-        var exact = FittingIterator.init(emoji ++ "x", width, method);
+        try testing.expectEqualStrings("", truncate(emoji ++ "x", width - 1, method).text);
+        const clipped = truncate(emoji ++ "x", width, method);
+        try testing.expectEqualStrings(emoji, clipped.text);
+        try testing.expectEqual(@as(usize, width), clipped.width);
+        var too_small = ClipIterator.init(emoji ++ "x", width - 1, method);
+        try testing.expectEqual(@as(?ClipIterator.Item, null), too_small.next());
+        var exact = ClipIterator.init(emoji ++ "x", width, method);
         const item = exact.next().?;
         try testing.expectEqualStrings(emoji, item.text);
         try testing.expectEqual(@as(usize, width), item.width);
-        try testing.expectEqual(@as(?FittingIterator.Item, null), exact.next());
+        try testing.expectEqual(@as(?ClipIterator.Item, null), exact.next());
     }
 }
 
-test "fitting counts a single cluster beyond the public width saturation" {
+test "truncate and ClipIterator count a single cluster beyond the public width saturation" {
     const repeat = 32_768;
     const piece = "👩‍";
     const text = try testing.allocator.alloc(u8, repeat * piece.len + "👩".len);
@@ -305,11 +347,26 @@ test "fitting counts a single cluster beyond the public width saturation" {
     for (0..repeat) |i| @memcpy(text[i * piece.len ..][0..piece.len], piece);
     @memcpy(text[repeat * piece.len ..], "👩");
     for ([_]Method{ .wcwidth, .no_zwj }) |method| {
-        var short = FittingIterator.init(text, 65_535, method);
-        try testing.expectEqual(@as(?FittingIterator.Item, null), short.next());
-        var exact = FittingIterator.init(text, 65_538, method);
+        try testing.expectEqualStrings("", truncate(text, 65_535, method).text);
+        try testing.expectEqual(@as(usize, 65_538), truncate(text, 65_538, method).width);
+        var short = ClipIterator.init(text, 65_535, method);
+        try testing.expectEqual(@as(?ClipIterator.Item, null), short.next());
+        var exact = ClipIterator.init(text, 65_538, method);
         try testing.expectEqual(@as(usize, 65_538), exact.next().?.width);
-        try testing.expectEqual(@as(?FittingIterator.Item, null), exact.next());
+        try testing.expectEqual(@as(?ClipIterator.Item, null), exact.next());
         try testing.expectEqual(@as(u16, 65_535), gwidth(text, method));
     }
+}
+
+test "wide Devanagari keeps Unicode widths outside the measured clusters" {
+    const method = Method.unicode_wide_devanagari;
+    for ([_][]const u8{ "बा", "कि", "हो", "क्ष", "क्षा", "त्रि" }) |cluster| {
+        try testing.expectEqual(2, gwidth(cluster, method));
+        try testing.expectEqual(1, gwidth(cluster, .unicode));
+    }
+    for ([_][]const u8{ "ASCII", "कर", "कू", "शुरू", "e\u{301}", "中", "👩‍💻", "👍🏽", "🇫🇷", "কা", "கா", "مَ", "Aा" }) |text| {
+        try testing.expectEqual(gwidth(text, .unicode), gwidth(text, method));
+    }
+    try testing.expectEqualStrings("बा", truncate("बाद", 2, method).text);
+    try testing.expectEqualStrings("बाद", truncate("बाद", 2, .unicode).text);
 }

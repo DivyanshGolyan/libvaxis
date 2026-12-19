@@ -113,6 +113,10 @@ pub const EventContext = struct {
 
     /// The event was handled, do not pass it on
     consume_event: bool = false,
+    /// Set during paste_start to receive bracketed paste text (including CR,
+    /// LF and tab) in borrowed multicodepoint key presses. Other controls and
+    /// paste boundaries remain individual events.
+    batch_paste: bool = false,
     /// Tells the event loop to redraw the UI
     redraw: bool = true,
     /// This event belongs to a surface-owned left-button drag.
@@ -221,6 +225,7 @@ pub const DrawContext = struct {
 
     // Size of a single cell, in pixels
     cell_size: Size,
+    width_override: ?vaxis.gwidth.Method = null,
 
     // Unicode stuff
     var width_method: vaxis.gwidth.Method = .unicode;
@@ -229,11 +234,8 @@ pub const DrawContext = struct {
         DrawContext.width_method = method;
     }
 
-    pub fn stringWidth(_: DrawContext, str: []const u8) usize {
-        return vaxis.gwidth.gwidth(
-            str,
-            DrawContext.width_method,
-        );
+    pub fn stringWidth(self: DrawContext, str: []const u8) usize {
+        return vaxis.gwidth.gwidth(str, self.widthMethod());
     }
 
     pub fn graphemeIterator(_: DrawContext, str: []const u8) vaxis.unicode.GraphemeIterator {
@@ -241,23 +243,22 @@ pub const DrawContext = struct {
     }
 
     /// The method `stringWidth` measures with.
-    pub fn widthMethod(_: DrawContext) vaxis.gwidth.Method {
-        return DrawContext.width_method;
+    pub fn widthMethod(self: DrawContext) vaxis.gwidth.Method {
+        return self.width_override orelse DrawContext.width_method;
     }
 
-    /// Iterate one line using the terminal's negotiated cell-width method.
-    pub fn fittingIterator(_: DrawContext, str: []const u8, limit: usize) vaxis.gwidth.FittingIterator {
-        return .init(str, limit, DrawContext.width_method);
+    /// Measure and draw this subtree with the same method as its layout.
+    pub fn withWidthMethod(self: DrawContext, method: vaxis.gwidth.Method) DrawContext {
+        var child = self;
+        child.width_override = method;
+        return child;
     }
 
     pub fn withConstraints(self: DrawContext, min: Size, max: MaxSize) DrawContext {
-        return .{
-            .arena = self.arena,
-            .cell_arena = self.cell_arena,
-            .min = min,
-            .max = max,
-            .cell_size = self.cell_size,
-        };
+        var child = self;
+        child.min = min;
+        child.max = max;
+        return child;
     }
 };
 
@@ -440,11 +441,16 @@ pub const Surface = struct {
     /// yields an empty window. Cursor changes stay on the scratch screen.
     /// Keep the buffer and scratch screen alive while using the window or
     /// its children. Do not deinit the scratch screen or free its buffer.
-    pub fn window(self: Surface, screen: *vaxis.Screen, method: vaxis.gwidth.Method) vaxis.Window {
+    pub fn window(self: Surface, ctx: DrawContext, screen: *vaxis.Screen) vaxis.Window {
         const count = @as(usize, self.size.width) * self.size.height;
         assert(self.buffer.len == 0 or self.buffer.len == count);
         const size: Size = if (self.buffer.len == count) self.size else .{};
-        screen.* = .{ .width = size.width, .height = size.height, .width_method = method, .buf = self.buffer };
+        screen.* = .{
+            .width = size.width,
+            .height = size.height,
+            .width_method = ctx.widthMethod(),
+            .buf = self.buffer,
+        };
         return .{
             .x_off = 0,
             .y_off = 0,
@@ -606,7 +612,14 @@ test "Surface.window borrows cells and clips child writes" {
     };
     surface.writeCell(0, 0, .{ .char = .{ .grapheme = "a" } });
     var screen: vaxis.Screen = undefined;
-    const win = surface.window(&screen, .unicode);
+
+    const ctx: DrawContext = .{ .arena = testing.allocator, .cell_arena = testing.allocator, .min = .{}, .max = .{}, .cell_size = .{} };
+
+    const previous = ctx.widthMethod();
+    defer DrawContext.init(previous);
+
+    DrawContext.init(.unicode);
+    const win = surface.window(ctx, &screen);
     try testing.expectEqualStrings("a", win.readCell(0, 0).?.char.grapheme);
     try testing.expectEqual(vaxis.gwidth.Method.unicode, win.screen.width_method);
     const child = win.child(.{ .x_off = 1, .y_off = 1, .width = 1 });
@@ -616,12 +629,15 @@ test "Surface.window borrows cells and clips child writes" {
     try testing.expectEqualDeep(vaxis.Cell{}, surface.readCell(2, 1));
 
     surface.buffer = &.{};
-    const empty = surface.window(&screen, .wcwidth);
+
+    DrawContext.init(.wcwidth);
+    const empty = surface.window(ctx, &screen);
     empty.writeCell(0, 0, .{});
     try testing.expect(empty.readCell(0, 0) == null);
 
     surface.size.height = 0;
-    const flat = surface.window(&screen, .unicode);
+    DrawContext.init(.unicode);
+    const flat = surface.window(ctx, &screen);
     try testing.expectEqual(surface.size.width, flat.width);
     try testing.expectEqual(0, flat.height);
 }
@@ -741,19 +757,22 @@ test "DrawContext preserves the separate cell allocator with constraints" {
     try std.testing.expectEqual(@as(usize, 0), arena.queryCapacity());
 }
 
-test "DrawContext fitting uses the negotiated width method" {
-    const ctx: DrawContext = .{ .arena = undefined, .cell_arena = undefined, .min = .{}, .max = .{}, .cell_size = .{} };
-    defer DrawContext.init(.unicode);
-    for ([_]struct { method: vaxis.gwidth.Method, width: usize }{
-        .{ .method = .unicode, .width = 2 },
-        .{ .method = .wcwidth, .width = 4 },
-        .{ .method = .no_zwj, .width = 4 },
-    }) |case| {
-        DrawContext.init(case.method);
-        var iter = ctx.fittingIterator("👩‍🚀x", case.width);
-        try std.testing.expectEqual(case.width, iter.next().?.width);
-        try std.testing.expectEqual(@as(?vaxis.gwidth.FittingIterator.Item, null), iter.next());
-    }
+test "scoped width survives constraints and agrees across fitting and drawing" {
+    const ctx: DrawContext = .{ .arena = testing.allocator, .cell_arena = testing.allocator, .min = .{}, .max = .{}, .cell_size = .{} };
+    const previous = ctx.widthMethod();
+    defer DrawContext.init(previous);
+    DrawContext.init(.unicode);
+    const child = ctx.withWidthMethod(.wcwidth).withConstraints(.{}, .{ .width = 4, .height = 1 });
+    const emoji = "👩‍🚀";
+    try testing.expectEqual(@as(usize, 2), ctx.stringWidth(emoji));
+    try testing.expectEqual(@as(usize, 4), child.stringWidth(emoji));
+    try testing.expectEqualStrings("", cell_line.fit(child, emoji, 2).text);
+    try testing.expectEqualStrings(emoji, cell_line.fit(ctx, emoji, 2).text);
+    var cells: [4]vaxis.Cell = @splat(.{});
+    const surface: Surface = .{ .size = child.max.size(), .widget = undefined, .buffer = &cells, .children = &.{} };
+    var screen: vaxis.Screen = undefined;
+    const win = surface.window(child, &screen);
+    try testing.expectEqual(vaxis.gwidth.Method.wcwidth, win.screen.width_method);
 }
 
 test "discardFocusRequestsSince keeps prior focus and preserves command order" {

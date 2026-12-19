@@ -7,7 +7,9 @@ const Model = struct {
     check_termios: bool = false,
     clipboard_ready: bool = false,
     paste_probe: bool = false,
-    editor_storage: [128]u8 = undefined,
+    keys: usize = 0,
+    batch: bool,
+    editor_storage: [16384]u8 = undefined,
     editor: vxfw.TextArea = undefined,
 
     fn widget(self: *Model) vxfw.Widget {
@@ -17,10 +19,17 @@ const Model = struct {
     fn capture(ptr: *anyopaque, ctx: *vxfw.EventContext, event: vxfw.Event) !void {
         const self: *Model = @ptrCast(@alignCast(ptr));
         switch (event) {
-            .paste_start => std.debug.print("fixture:paste-start\n", .{}),
-            .paste_end => std.debug.print("fixture:paste-end:{s}\n", .{self.editor.text()}),
+            .paste_start => {
+                ctx.batch_paste = self.batch;
+                std.debug.print("fixture:paste-start\n", .{});
+            },
+            .paste_end => {
+                std.debug.print("fixture:paste-keys:{d}\n", .{self.keys});
+                std.debug.print("fixture:paste-end:{s}\n", .{self.editor.text()});
+            },
             .focus_out => std.debug.print("fixture:paste-blur\n", .{}),
             .key_press => |key| {
+                self.keys += 1;
                 if (key.mods.ctrl and key.codepoint == 'c') std.debug.print("fixture:paste-shortcut\n", .{});
                 if (key.matches('q', .{})) {
                     self.check_termios = true;
@@ -98,6 +107,7 @@ pub fn main(init: std.process.Init) !void {
     var model: Model = .{
         .input = &input.interface,
         .output = app.tty.writer(),
+        .batch = init.environ_map.contains("VAXIS_TEST_BATCH"),
         .paste_probe = init.environ_map.contains("VAXIS_TEST_PASTE"),
     };
     model.editor = vxfw.TextArea.init(&model.editor_storage);

@@ -80,6 +80,7 @@ query_futex: atomic.Value(u32) = atomic.Value(u32).init(0),
 /// closing it (finishQueries), which run on different threads: the reader
 /// thread closes it on DA1, the queryTerminal caller on timeout.
 query_mutex: std.Io.Mutex = .init,
+probe_devanagari: bool = false,
 
 /// If Queries were sent, we set this to false. We reset to true when all queries are complete, by
 /// calling finishQueries.
@@ -296,7 +297,13 @@ pub fn exitAltScreen(self: *Vaxis, tty: *std.Io.Writer) !void {
 /// This call will block until Vaxis.query_futex is woken up, or the timeout.
 /// Event loops can wake up this futex when cap_da1 is received
 pub fn queryTerminal(self: *Vaxis, tty: *std.Io.Writer, timeout: std.Io.Duration) !void {
-    try self.queryTerminalSend(tty);
+    try self.queryTerminalAtStartup(tty, timeout, 0);
+}
+
+/// Supply the usable width of a blank alternate screen before the first frame.
+/// Zero keeps discovery to the regular OSC probes.
+pub fn queryTerminalAtStartup(self: *Vaxis, tty: *std.Io.Writer, timeout: std.Io.Duration, blank_columns: u16) !void {
+    try self.queryTerminalSendAtStartup(tty, blank_columns);
     const waited = std.Io.futexWaitTimeout(
         self.io,
         u32,
@@ -332,9 +339,9 @@ pub fn finishQueries(vx: *Vaxis) void {
     vx.queries_done.store(true, .unordered);
 }
 
-/// Both probes move the cursor home first, so only the reported column
-/// matters. A terminal without OSC 66 swallows the payload and reports
-/// column 0.
+/// On the alternate screen the second probe starts at column five. The
+/// scaled space advances zero or two cells, then बा advances one or two.
+/// The four resulting positions distinguish both measurements in one CPR.
 fn applyProbeColumns(vx: *Vaxis, cols: [CursorPositionRequests.probe_count]?u16) void {
     // Explicit width 1 leaves the cursor on the second column.
     if (cols[0] == 1) {
@@ -343,8 +350,15 @@ fn applyProbeColumns(vx: *Vaxis, cols: [CursorPositionRequests.probe_count]?u16)
         vx.caps.unicode = .unicode;
         vx.screen.width_method = .unicode;
     }
-    // Scaled text at scale 2 leaves it on the third.
-    if (cols[1] == 2) {
+    const column = cols[1] orelse return;
+    if (vx.probe_devanagari and column >= 5 and column <= 8 and cols[0] == 0 and
+        vx.cursor_position_requests.unicode_active and !vx.caps.explicit_width)
+    {
+        vx.caps.unicode = if (column == 6 or column == 8) .unicode_wide_devanagari else .unicode;
+        vx.screen.width_method = vx.caps.unicode;
+    }
+    const scaled = if (vx.probe_devanagari) column == 7 or column == 8 else column == 2;
+    if (scaled) {
         log.info("scaled text capability detected", .{});
         vx.caps.scaled_text = true;
     }
@@ -354,6 +368,12 @@ fn applyProbeColumns(vx: *Vaxis, cols: [CursorPositionRequests.probe_count]?u16)
 /// is only for use with a custom main loop. Call Vaxis.queryTerminal() if
 /// you are using Loop.run()
 pub fn queryTerminalSend(vx: *Vaxis, tty: *std.Io.Writer) !void {
+    try vx.queryTerminalSendAtStartup(tty, 0);
+}
+
+/// Nonblocking form of queryTerminalAtStartup for custom event loops.
+pub fn queryTerminalSendAtStartup(vx: *Vaxis, tty: *std.Io.Writer, blank_columns: u16) !void {
+    const measure = builtin.os.tag != .windows and vx.state.alt_screen and blank_columns >= 9;
     // Register the two probe reports as cursor position requests, so the parser
     // claims them as probe answers rather than delivering them as reports or
     // legacy F3 keypresses. Capability probes use CPR too, so this fails while
@@ -363,6 +383,7 @@ pub fn queryTerminalSend(vx: *Vaxis, tty: *std.Io.Writer) !void {
         vx.query_mutex.lockUncancelable(vx.io);
         defer vx.query_mutex.unlock(vx.io);
         try vx.cursor_position_requests.openProbes();
+        vx.probe_devanagari = measure;
         vx.queries_done.store(false, .unordered);
     }
     errdefer vx.finishQueries();
@@ -394,14 +415,14 @@ pub fn queryTerminalSend(vx: *Vaxis, tty: *std.Io.Writer) !void {
         // renders the space and reports column 2.
         ctlseqs.home ++
         ctlseqs.explicit_width_query ++
-        ctlseqs.cursor_position_request ++
-        // Scaled text probe, same shape: a supported terminal draws the space
-        // two columns wide and reports column 3.
-        ctlseqs.home ++
-        ctlseqs.scaled_text_query ++
-        ctlseqs.multi_cursor_query ++
-        ctlseqs.cursor_position_request ++
-        ctlseqs.xtversion ++
+        ctlseqs.cursor_position_request);
+    const scaled = ctlseqs.scaled_text_query ++ ctlseqs.multi_cursor_query;
+    if (measure) {
+        try tty.writeAll("\x1b[1;5H" ++ scaled ++ "\x1b[8mबा\x1b[28m" ++ ctlseqs.cursor_position_request ++ "\x1b[1;5H    " ++ ctlseqs.home);
+    } else {
+        try tty.writeAll(ctlseqs.home ++ scaled ++ ctlseqs.cursor_position_request);
+    }
+    try tty.writeAll(ctlseqs.xtversion ++
         ctlseqs.csi_u_query ++
         ctlseqs.kitty_graphics_query ++
         // Must precede DA1: a DA1 reply arriving first means no support
@@ -451,7 +472,7 @@ pub fn enableDetectedFeatures(self: *Vaxis, tty: *std.Io.Writer) !void {
                 try self.enableKittyKeyboard(tty, self.opts.kitty_keyboard_flags);
             }
             // Only enable mode 2027 if we don't have explicit width
-            if (self.caps.unicode == .unicode and !self.caps.explicit_width) {
+            if ((self.caps.unicode == .unicode or self.caps.unicode == .unicode_wide_devanagari) and !self.caps.explicit_width) {
                 try tty.writeAll(ctlseqs.unicode_set);
             }
         },
@@ -479,6 +500,24 @@ pub fn setTerminalVersion(self: *Vaxis, identity: []const u8) void {
     @memcpy(self.caps.terminal_version_buf[0..n], identity[0..n]);
     self.caps.terminal_version_len = @intCast(n);
 }
+
+const LinkWriter = struct {
+    tty: *std.Io.Writer,
+    active: Hyperlink = .{},
+
+    fn set(self: *LinkWriter, next: Hyperlink) !void {
+        if (next.uri.len == 0) return self.close();
+        if (std.mem.eql(u8, self.active.uri, next.uri) and std.mem.eql(u8, self.active.params, next.params)) return;
+        try self.tty.print(ctlseqs.osc8, .{ next.params, next.uri });
+        self.active = next;
+    }
+
+    fn close(self: *LinkWriter) !void {
+        if (self.active.uri.len == 0) return;
+        try self.tty.writeAll(ctlseqs.osc8_clear);
+        self.active = .{};
+    }
+};
 
 /// draws the screen to the terminal
 pub fn render(self: *Vaxis, tty: *std.Io.Writer) !void {
@@ -510,7 +549,8 @@ pub fn render(self: *Vaxis, tty: *std.Io.Writer) !void {
     var row: u16 = 0;
     var col: u16 = 0;
     var cursor: Style = .{};
-    var link: Hyperlink = .{};
+    var link: LinkWriter = .{ .tty = tty };
+    errdefer link.close() catch {};
     const CursorPos = struct {
         row: u16 = 0,
         col: u16 = 0,
@@ -597,21 +637,13 @@ pub fn render(self: *Vaxis, tty: *std.Io.Writer) !void {
             last.skip)
         {
             reposition = true;
-            // Close any osc8 sequence we might be in before
-            // repositioning
-            if (link.uri.len > 0) {
-                try tty.writeAll(ctlseqs.osc8_clear);
-            }
             continue;
         }
         if (!started) {
             try startRender.run(self, tty, &cursor_pos, &reposition, &started, &sync_active);
         }
         self.screen_last.buf[i].skipped = false;
-        defer {
-            cursor = cell.style;
-            link = cell.link;
-        }
+        defer cursor = cell.style;
         // Set this cell in the last frame
         self.screen_last.writeCell(col, row, cell.*);
 
@@ -636,7 +668,7 @@ pub fn render(self: *Vaxis, tty: *std.Io.Writer) !void {
         // reposition the cursor, if needed
         if (reposition) {
             reposition = false;
-            link = .{};
+            try link.close();
             if (self.state.alt_screen)
                 try tty.print(ctlseqs.cup, .{ row + 1, col + 1 })
             else {
@@ -835,16 +867,7 @@ pub fn render(self: *Vaxis, tty: *std.Io.Writer) !void {
             try tty.writeAll(seq);
         }
 
-        // url
-        if (!std.mem.eql(u8, link.uri, cell.link.uri)) {
-            var ps = cell.link.params;
-            if (cell.link.uri.len == 0) {
-                // Empty out the params no matter what if we don't have
-                // a url
-                ps = "";
-            }
-            try tty.print(ctlseqs.osc8, .{ ps, cell.link.uri });
-        }
+        try link.set(cell.link);
 
         // scale
         if (self.caps.scaled_text and !cell.scale.eql(.{})) {
@@ -891,6 +914,7 @@ pub fn render(self: *Vaxis, tty: *std.Io.Writer) !void {
         cursor_pos.row = row;
     }
     if (!started) return;
+    try link.close();
     if (self.screen.cursor_vis) {
         if (self.state.alt_screen) {
             try tty.print(
@@ -1488,7 +1512,8 @@ pub fn prettyPrint(self: *Vaxis, tty: *std.Io.Writer) !void {
     var row: u16 = 0;
     var col: u16 = 0;
     var cursor: Style = .{};
-    var link: Hyperlink = .{};
+    var link: LinkWriter = .{ .tty = tty };
+    errdefer link.close() catch {};
     var cursor_pos: struct {
         row: u16 = 0,
         col: u16 = 0,
@@ -1526,15 +1551,12 @@ pub fn prettyPrint(self: *Vaxis, tty: *std.Io.Writer) !void {
             reposition = true;
             continue;
         }
-        defer {
-            cursor = cell.style;
-            link = cell.link;
-        }
+        defer cursor = cell.style;
 
         // reposition the cursor, if needed
         if (reposition) {
             reposition = false;
-            link = .{};
+            try link.close();
             if (cursor_pos.row == row) {
                 const n = col - cursor_pos.col;
                 if (n > 0)
@@ -1731,20 +1753,12 @@ pub fn prettyPrint(self: *Vaxis, tty: *std.Io.Writer) !void {
             try tty.writeAll(seq);
         }
 
-        // url
-        if (!std.mem.eql(u8, link.uri, cell.link.uri)) {
-            var ps = cell.link.params;
-            if (cell.link.uri.len == 0) {
-                // Empty out the params no matter what if we don't have
-                // a url
-                ps = "";
-            }
-            try tty.print(ctlseqs.osc8, .{ ps, cell.link.uri });
-        }
+        try link.set(cell.link);
         try tty.writeAll(cell.char.grapheme);
         cursor_pos.col = col + w;
         cursor_pos.row = row;
     }
+    try link.close();
     try tty.writeAll("\r\n");
     try tty.flush();
 }
@@ -2227,4 +2241,85 @@ test "resetTerminalBackgroundColor retries a failed reset and avoids a second re
     try vx.resetTerminalBackgroundColor(&writer.writer);
     try vx.resetState(&writer.writer);
     try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, writer.written(), ctlseqs.osc11_reset));
+}
+
+test "ordinary alternate screen queries leave existing text alone" {
+    var env = try std.testing.environ.createMap(std.testing.allocator);
+    defer env.deinit();
+    var vx = try Vaxis.init(std.testing.io, std.testing.allocator, &env, .{});
+    var writer: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer writer.deinit();
+    defer vx.deinit(std.testing.allocator, &writer.writer);
+    try vx.enterAltScreen(&writer.writer);
+    try vx.queryTerminalSend(&writer.writer);
+    try std.testing.expect(std.mem.indexOf(u8, writer.written(), "बा") == null);
+}
+
+test "OSC 8 follows emitted cells across repaint, skips, wraps and frame end" {
+    const alloc = std.testing.allocator;
+    var env: std.process.Environ.Map = .init(alloc);
+    defer env.deinit();
+    var out: std.Io.Writer.Allocating = .init(alloc);
+    defer out.deinit();
+    var vx = try Vaxis.init(std.testing.io, alloc, &env, .{});
+    defer vx.deinit(alloc, &out.writer);
+    vx.state.alt_screen = true;
+    const uri = "https://example.test/path";
+    const start = "\x1b]8;;" ++ uri ++ "\x1b\\";
+    const end = ctlseqs.osc8_clear;
+    const linked: Cell = .{ .char = .{ .grapheme = "L" }, .link = .{ .uri = uri } };
+    const plain: Cell = .{ .char = .{ .grapheme = "P" } };
+    try vx.resize(alloc, &out.writer, .{ .cols = 2, .rows = 2, .x_pixel = 0, .y_pixel = 0 });
+    vx.window().fill(plain);
+    vx.window().writeCell(1, 0, linked);
+    vx.window().writeCell(1, 1, linked);
+    vx.queueRefresh();
+    out.clearRetainingCapacity();
+    try vx.render(&out.writer);
+    try std.testing.expect(std.mem.indexOf(u8, out.written(), start ++ "L" ++ end ++ "\x1b[2;1HP" ++ start ++ "L" ++ end) != null);
+
+    vx.window().writeCell(0, 0, linked);
+    out.clearRetainingCapacity();
+    try vx.render(&out.writer);
+    try std.testing.expectEqual(1, std.mem.count(u8, out.written(), end));
+    out.clearRetainingCapacity();
+    try vx.render(&out.writer);
+    try std.testing.expectEqual(0, out.written().len);
+
+    vx.window().writeCell(1, 0, plain);
+    vx.queueRefresh();
+    out.clearRetainingCapacity();
+    try vx.render(&out.writer);
+    try std.testing.expect(std.mem.indexOf(u8, out.written(), start ++ "L" ++ end ++ "P") != null);
+
+    vx.window().writeCell(1, 0, linked);
+    var continuation = linked;
+    continuation.wrapped = true;
+    vx.window().writeCell(0, 1, continuation);
+    var next = linked;
+    next.link.params = "id=b";
+    vx.window().writeCell(1, 1, next);
+    vx.queueRefresh();
+    out.clearRetainingCapacity();
+    try vx.render(&out.writer);
+    try std.testing.expect(std.mem.indexOf(u8, out.written(), start ++ "LLL\x1b]8;id=b;" ++ uri ++ "\x1b\\L" ++ end) != null);
+}
+
+test "prettyPrint closes OSC 8 before moving rows and before the final newline" {
+    const alloc = std.testing.allocator;
+    var env: std.process.Environ.Map = .init(alloc);
+    defer env.deinit();
+    var out: std.Io.Writer.Allocating = .init(alloc);
+    defer out.deinit();
+    var vx = try Vaxis.init(std.testing.io, alloc, &env, .{});
+    defer vx.deinit(alloc, &out.writer);
+    try vx.resize(alloc, &out.writer, .{ .cols = 2, .rows = 2, .x_pixel = 0, .y_pixel = 0 });
+    const linked: Cell = .{ .char = .{ .grapheme = "L" }, .link = .{ .uri = "https://example.test" } };
+    vx.window().fill(.{ .char = .{ .grapheme = "P" } });
+    vx.window().writeCell(1, 0, linked);
+    vx.window().writeCell(1, 1, linked);
+    out.clearRetainingCapacity();
+    try vx.prettyPrint(&out.writer);
+    try std.testing.expect(std.mem.indexOf(u8, out.written(), "L" ++ ctlseqs.osc8_clear ++ "\n\rP") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out.written(), "L" ++ ctlseqs.osc8_clear ++ "\r\n") != null);
 }

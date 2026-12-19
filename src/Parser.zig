@@ -34,6 +34,7 @@ pub const CursorPositionRequests = struct {
     last_request_at: std.Io.Timestamp = .zero,
     /// Open from openProbes until closeProbes.
     probe_window: bool = false,
+    unicode_active: bool = false,
     /// Probe reports still expected in this window.
     probes_owed: u2 = 0,
     /// The 0-based column each probe reported, in the order the probes were
@@ -107,6 +108,7 @@ pub const CursorPositionRequests = struct {
         self.probes_owed = probe_count;
         self.probe_cols = @splat(null);
         self.probe_window = true;
+        self.unicode_active = false;
         self.last_request_at = now;
     }
 
@@ -398,6 +400,24 @@ fn utf8Start(input: []const u8) Utf8Start {
         if (input[i] < low or input[i] > high) return .{ .malformed = i };
     }
     return .{ .whole = len };
+}
+
+/// Complete ground-state text keys at the beginning of a bracketed paste
+/// fragment. Leave other controls, escape sequences, malformed input and
+/// any partial UTF-8 scalar to the normal parser.
+pub fn pasteText(input: []const u8) []const u8 {
+    var n: usize = 0;
+    while (n < input.len) {
+        switch (input[n]) {
+            '\r', '\n', '\t', 0x20...0x7e => n += 1,
+            0x80...0xff => switch (utf8Start(input[n..])) {
+                .whole => |len| n += len,
+                else => break,
+            },
+            else => break,
+        }
+    }
+    return input[0..n];
 }
 
 /// Parse ground state
@@ -1102,7 +1122,15 @@ inline fn parseCsi(input: []const u8, text_buf: []u8, cursor_position_requests: 
                 // Unicode Core, see https://github.com/contour-terminal/terminal-unicode-core
                 2027 => switch (pm) {
                     0, 4 => return null_event,
-                    else => return .{ .event = .cap_unicode, .n = sequence.len },
+                    1...3 => {
+                        if (cursor_position_requests) |pending| {
+                            pending.mutex.lockUncancelable(pending.io);
+                            defer pending.mutex.unlock(pending.io);
+                            if (pending.probe_window) pending.unicode_active = pm != 2;
+                        }
+                        return .{ .event = .cap_unicode, .n = sequence.len };
+                    },
+                    else => return null_event,
                 },
                 // Color scheme reportnig, see https://github.com/contour-terminal/contour/blob/master/docs/vt-extensions/color-palette-update-notifications.md
                 2031 => switch (pm) {
@@ -1494,6 +1522,20 @@ test "parse: VT220 home and end" {
 
         try testing.expectEqual(case.input.len, result.n);
         try testing.expectEqual(expected_event, result.event);
+    }
+}
+
+test "paste runs stop before controls, malformed bytes, partial scalars and escape markers" {
+    const body = "ab\r\n\t漢e\u{301}🤝";
+    for (0..body.len + 1) |end| {
+        var complete = end;
+        while (!std.unicode.utf8ValidateSlice(body[0..complete])) complete -= 1;
+        try std.testing.expectEqualStrings(body[0..complete], pasteText(body[0..end]));
+    }
+    for ([_][]const u8{ "\x03", "\x00", "\x7f", "\x1b[201~z", "\x1b[O", "\xf0\x9f", "\xff" }) |tail| {
+        var buf: [64]u8 = undefined;
+        const bytes = try std.fmt.bufPrint(&buf, "{s}{s}", .{ body, tail });
+        try std.testing.expectEqualStrings(body, pasteText(bytes));
     }
 }
 
