@@ -8,6 +8,8 @@ pub const Options = struct {
     currentTarget: *const fn (Widget) ?u64,
     /// In descending order of preference. Keep the slice alive until App.run returns.
     choices: []const Choice,
+    /// Maximum idle interval between frames of a pending offer or read.
+    idle_timeout: std.Io.Duration,
 };
 
 pub const Mime = enum { png, jpeg, text, tiff };

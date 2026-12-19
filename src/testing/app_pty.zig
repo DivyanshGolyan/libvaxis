@@ -115,6 +115,7 @@ pub fn main(init: std.process.Init) !void {
     var signal: vxfw.App.Wake = .{};
     var opts: vxfw.App.Options = .{ .clipboard = .{
         .currentTarget = Model.clipboardTarget,
+        .idle_timeout = .fromSeconds(5),
         .choices = &.{.{ .read = .{ .mime = .text, .max_bytes = 32 } }},
     } };
     if (init.environ_map.contains("VAXIS_TEST_WAKE")) {

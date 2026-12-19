@@ -1,4 +1,5 @@
 const std = @import("std");
+const protocol = @import("../../clipboard.zig");
 const clipboard = @import("types.zig");
 const Choice = clipboard.Choice;
 const Failure = clipboard.Failure;
@@ -46,7 +47,7 @@ pub const Transaction = struct {
 
     const Offer = struct {
         epoch: u64,
-        primary: bool,
+        location: protocol.Location,
         password: [password_limit]u8 = undefined,
         password_len: usize = 0,
         list: [offer_limit]u8 = undefined,
@@ -216,7 +217,7 @@ pub const Transaction = struct {
 
     fn beginOffer(self: *Transaction, frame: Frame, epoch: u64) void {
         if (frame.id != null or frame.status != .OK) return;
-        self.phase = .{ .offer = .{ .epoch = epoch, .primary = frame.primary } };
+        self.phase = .{ .offer = .{ .epoch = epoch, .location = frame.location } };
         const offer = &self.phase.offer;
         if (!frame.valid) {
             offer.discarded = true;
@@ -246,7 +247,12 @@ pub const Transaction = struct {
                 }
             },
             .DONE => {
-                const choice = if (offer.discarded) null else preferredChoice(self.choices, offer.list[0..offer.list_len], offer.primary);
+                const types: protocol.Types = .{
+                    .location = offer.location,
+                    .list = offer.list[0..offer.list_len],
+                    .password = if (offer.password_len == 0) null else offer.token(),
+                };
+                const choice = if (offer.discarded) null else preferredChoice(self.choices, types);
                 const generation = offer.epoch;
                 switch (choice orelse {
                     self.phase = .idle;
@@ -258,7 +264,7 @@ pub const Transaction = struct {
                     },
                     .read => |read| {
                         self.next_id +%= 1;
-                        const request = makeRequest(self.next_id, offer.primary, offer.token(), read.mime);
+                        const request = makeRequest(self.next_id, types, read.mime);
                         self.phase = .{ .read = .{ .epoch = generation, .id = self.next_id, .mime = read.mime, .limit = read.max_bytes } };
                         return .{ .read = request };
                     },
@@ -312,7 +318,7 @@ const Frame = struct {
     password: ?[]const u8 = null,
     mime: ?[]const u8 = null,
     payload: []const u8 = "",
-    primary: bool = false,
+    location: protocol.Location = .clipboard,
     valid: bool = true,
 
     fn parse(bytes: []const u8) Frame {
@@ -348,8 +354,7 @@ const Frame = struct {
                 },
                 .mime => result.mime = value,
                 .loc => {
-                    result.primary = eql(value, "primary");
-                    if (!result.primary) result.valid = false;
+                    if (eql(value, "primary")) result.location = .primary else result.valid = false;
                 },
             }
         }
@@ -387,24 +392,24 @@ fn decodeChunk(buffer: []u8, encoded: []const u8) ?[]const u8 {
     return dest;
 }
 
-fn preferredChoice(choices: []const Choice, bytes: []const u8, primary: bool) ?Choice {
+fn preferredChoice(choices: []const Choice, types: protocol.Types) ?Choice {
     for (choices) |choice| {
         const mime = switch (choice) {
             .read => |read| read.mime,
-            .delegate => |mime| if (primary) continue else mime,
+            .delegate => |mime| if (types.location == .primary) continue else mime,
         };
-        var tokens = std.mem.tokenizeAny(u8, bytes, " \t\r\n\x0b\x0c");
+        var tokens = types.iterator();
         while (tokens.next()) |token| if (eql(token, mimeName(mime))) return choice;
     }
     return null;
 }
 
-fn makeRequest(id: u64, primary: bool, password: []const u8, mime: Mime) Request {
+fn makeRequest(id: u64, types: protocol.Types, mime: Mime) Request {
     var request: Request = .{};
     var writer = std.Io.Writer.fixed(&request.buffer);
     writer.print("\x1b]5522;type=read:id={d}", .{id}) catch unreachable;
-    if (primary) writer.writeAll(":loc=primary") catch unreachable;
-    if (password.len != 0) writer.print(":pw={s}:name=UGFzdGUgZXZlbnQ=", .{password}) catch unreachable;
+    if (types.location == .primary) writer.writeAll(":loc=primary") catch unreachable;
+    if (types.password) |password| writer.print(":pw={s}:name=UGFzdGUgZXZlbnQ=", .{password}) catch unreachable;
     var encoded: [base64.Encoder.calcSize("text/plain".len)]u8 = undefined;
     writer.print(";{s}\x1b\\", .{base64.Encoder.encode(&encoded, mimeName(mime))}) catch unreachable;
     request.len = writer.end;
@@ -444,6 +449,7 @@ test "SUI-122 OSC 5522 clipboard offers request only a supported representation"
     {
         const cases = [_]struct { list: []const u8, type_payload: ?[]const u8 = null, local: bool = false }{
             .{ .list = "text/plain image/jpeg image/tiff image/png\n", .type_payload = "aW1hZ2UvcG5n" },
+            .{ .list = "image/tiff\x0bimage/png\x0ctext/plain", .type_payload = "aW1hZ2UvcG5n" },
             .{ .list = "image/png\timage/jpeg", .type_payload = "aW1hZ2UvcG5n" },
             .{ .list = "image/tiff text/plain image/jpeg\r\n", .type_payload = "aW1hZ2UvanBlZw==" },
             .{ .list = "image/tiff text/plain blah\n", .type_payload = "dGV4dC9wbGFpbg==" },

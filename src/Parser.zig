@@ -1,3 +1,4 @@
+const ctlseqs = @import("ctlseqs.zig");
 const std = @import("std");
 const testing = std.testing;
 const Color = @import("Cell.zig").Color;
@@ -196,8 +197,8 @@ pub fn parse(self: *Parser, input: []const u8, paste_allocator: ?std.mem.Allocat
     if (self.osc_5522) |osc| {
         if (osc.inProgress()) {
             if (osc.draining) {
-                const paste_start = "\x1b[200~";
-                const paste_end = "\x1b[201~";
+                const paste_start = ctlseqs.bp_start;
+                const paste_end = ctlseqs.bp_end;
                 if (input.len < paste_start.len and
                     (std.mem.startsWith(u8, paste_start, input) or std.mem.startsWith(u8, paste_end, input)))
                     return .{ .event = null, .n = 0 };
@@ -975,7 +976,6 @@ inline fn parseCsi(input: []const u8, text_buf: []u8, cursor_position_requests: 
         'M', 'm' => return parseMouse(sequence, input),
         'c' => {
             // Primary DA (CSI ? Pm c)
-            std.debug.assert(sequence.len >= 4); // ESC [ ? c == 4 bytes
             switch (input[2]) {
                 '?' => return .{ .event = .cap_da1, .n = sequence.len },
                 else => return null_event,
@@ -1227,7 +1227,10 @@ inline fn parseMouse(input: []const u8, full_input: []const u8) Result {
     var py: i16 = undefined;
     var xterm: bool = undefined;
     if (input.len == 3 and input[2] == 'M') {
-        // An X10 report's three bytes follow the sequence; wait for them.
+        // A control key cannot be part of the three offset-encoded X10 bytes.
+        for (full_input[3..@min(6, full_input.len)]) |byte| {
+            if (byte < 32) return null_event;
+        }
         if (full_input.len < 6) return .{ .event = null, .n = 0 };
         xterm = true;
         button_mask = full_input[3] - 32;
@@ -1247,7 +1250,8 @@ inline fn parseMouse(input: []const u8, full_input: []const u8) Result {
     if (button_mask & mouse_bits.leave > 0)
         return .{ .event = .mouse_leave, .n = if (xterm) 6 else input.len };
 
-    const button: Mouse.Button = @fromBackingInt(@intCast(button_mask & mouse_bits.buttons));
+    const button = std.enums.fromInt(Mouse.Button, button_mask & mouse_bits.buttons) orelse
+        return .{ .event = null, .n = if (xterm) 6 else input.len };
     const motion = button_mask & mouse_bits.motion > 0;
     const shift = button_mask & mouse_bits.shift > 0;
     const alt = button_mask & mouse_bits.alt > 0;
@@ -2253,6 +2257,26 @@ test "parse: an X10 mouse report waits for its three bytes" {
     const whole = try parser.parse("\x1b[M isZ", alloc);
     try testing.expectEqual(6, whole.n);
     try testing.expect(whole.event.? == .mouse);
+}
+
+test "parse: control bytes end an incomplete X10 report and remain available" {
+    var parser: Parser = .{};
+    for ([_][]const u8{ "\x1b[M\r", "\x1b[Ma\r", "\x1b[M\rab", "\x1b[Ma\rb", "\x1b[Mab\r" }) |input| {
+        const result = try parser.parse(input, null);
+        try testing.expectEqual(3, result.n);
+        try testing.expectEqual(@as(?Event, null), result.event);
+        const key = try parser.parse(input[result.n..], null);
+        try testing.expect(key.event.? == .key_press);
+    }
+}
+
+test "parse: bare CSI c and unsupported mouse buttons are ignored" {
+    var parser: Parser = .{};
+    for ([_][]const u8{ "\x1b[c", "\x1b[<192;1;1M", "\x1b[M\xe0!!" }) |input| {
+        const result = try parser.parse(input, null);
+        try testing.expectEqual(input.len, result.n);
+        try testing.expectEqual(@as(?Event, null), result.event);
+    }
 }
 
 test "parse: disambiguate shift + space" {
