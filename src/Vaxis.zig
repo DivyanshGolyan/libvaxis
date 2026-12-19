@@ -218,7 +218,8 @@ pub fn resetState(self: *Vaxis, tty: *std.Io.Writer) !void {
     try tty.flush();
 }
 
-/// resize allocates a slice of cells equal to the number of cells
+/// If the cell and pixel dimensions are unchanged, resize preserves the frame.
+/// Otherwise it allocates a slice of cells equal to the number of cells
 /// required to display the screen (ie width x height). Any previous screen is
 /// freed when resizing. The cursor will be sent to it's home position, a
 /// hardware clear-below-cursor will be sent, and the cursor will be hidden
@@ -228,6 +229,14 @@ pub fn resize(
     tty: *std.Io.Writer,
     winsize: Winsize,
 ) !void {
+    if (winsize.cols == self.screen.width and
+        winsize.rows == self.screen.height and
+        winsize.x_pixel == self.screen.width_pix and
+        winsize.y_pixel == self.screen.height_pix)
+    {
+        self.screen.width_method = self.caps.unicode;
+        return;
+    }
     log.debug("resizing screen: width={d} height={d}", .{ winsize.cols, winsize.rows });
     const replacements = blk: {
         var screen = try Screen.init(alloc, winsize);
@@ -1880,6 +1889,32 @@ test "render: no output when nothing changed and the cursor is visible" {
     try std.testing.expectEqual(@as(usize, 0), output.len);
 }
 
+test "resize: an unchanged size writes nothing" {
+    var env_map = try std.testing.environ.createMap(std.testing.allocator);
+    defer env_map.deinit();
+    var vx = try Vaxis.init(std.testing.io, std.testing.allocator, &env_map, .{});
+    var writer: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer writer.deinit();
+    defer vx.deinit(std.testing.allocator, &writer.writer);
+
+    const size: Winsize = .{ .rows = 3, .cols = 3, .x_pixel = 30, .y_pixel = 60 };
+    try vx.enterAltScreen(&writer.writer);
+    try vx.resize(std.testing.allocator, &writer.writer, size);
+    vx.window().writeCell(0, 0, .{ .char = .{ .grapheme = "a" } });
+    try vx.render(&writer.writer);
+    writer.clearRetainingCapacity();
+
+    try vx.resize(std.testing.allocator, &writer.writer, size);
+    try std.testing.expectEqualStrings("", writer.written());
+    try std.testing.expectEqualStrings("a", vx.window().readCell(0, 0).?.char.grapheme);
+    try vx.render(&writer.writer);
+    try std.testing.expectEqualStrings("", writer.written());
+
+    // A change in pixel size alone is a resize.
+    try vx.resize(std.testing.allocator, &writer.writer, .{ .rows = 3, .cols = 3, .x_pixel = 60, .y_pixel = 120 });
+    try std.testing.expect(writer.written().len > 0);
+}
+
 test "resize: hides the cursor when the frame is left empty" {
     var env_map = try std.testing.environ.createMap(std.testing.allocator);
     defer env_map.deinit();
@@ -2232,7 +2267,9 @@ test "secondary cursors: resize releases the replaced screen's cursors" {
         vx.window().showCursor(0, 0);
         try vx.render(&w.writer);
     }
-    try vx.resize(std.testing.allocator, &w.writer, size);
+    var larger = size;
+    larger.rows += 1;
+    try vx.resize(std.testing.allocator, &w.writer, larger);
     vx.window().showCursor(0, 0);
     try vx.render(&w.writer);
 
