@@ -63,14 +63,14 @@ pub fn draw(self: *const FlexColumn, ctx: vxfw.DrawContext) Allocator.Error!vxfw
             height + @as(u16, @intCast((surplus * child.flex) / total_flex));
         const child_height = @min(requested, available);
 
-        const child_ctx = ctx.withConstraints(
-            .{ .width = ctx.min.width, .height = child_height },
-            .{ .width = max_size.width, .height = child_height },
-        );
-        var surface = if (available == 0 and constrained)
-            vxfw.Surface.empty(child.widget)
+        const child_ctx = if (available == 0)
+            ctx.withConstraints(.{ .width = ctx.min.width }, .{ .width = max_size.width })
         else
-            try child.widget.draw(child_ctx);
+            ctx.withConstraints(
+                .{ .width = ctx.min.width, .height = child_height },
+                .{ .width = max_size.width, .height = child_height },
+            );
+        var surface = try child.widget.draw(child_ctx);
         if (surface.size.height > child_height) surface = surface.trimHeight(child_height);
 
         subsurface.* = .{ .origin = .{ .col = 0, .row = used_height }, .surface = surface };
