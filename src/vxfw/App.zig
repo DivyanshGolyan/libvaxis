@@ -159,12 +159,19 @@ pub fn run(self: *App, widget: vxfw.Widget, opts: Options) anyerror!void {
     };
 }
 
-/// Classify a terminal writer failure, including one delivered after run returns.
-/// Set the TTY writer's error before calling this on the app thread.
-pub fn terminalWriteError(self: *App, err: anyerror) anyerror {
+/// Settle the last consumer failure after joining it, before terminal teardown.
+pub fn finishOutput(self: *App, ended: anyerror!void, failure: ?std.Io.File.Writer.Error) anyerror!void {
+    const err = failure orelse return ended;
+    if (!@import("builtin").is_test) self.tty.output.stream.err = err;
+    const classified = self.terminalWriteError(error.WriteFailed);
+    try ended;
+    if (!self.terminal_disconnected) return classified;
+}
+
+fn terminalWriteError(self: *App, err: anyerror) anyerror {
     if (!@import("builtin").is_test and @import("builtin").os.tag != .windows and
-        err == error.WriteFailed and self.tty.tty_writer.err != null and
-        self.tty.tty_writer.err.? == error.InputOutput and self.tty.hungUp())
+        err == error.WriteFailed and self.tty.output.stream.err != null and
+        self.tty.output.stream.err.? == error.InputOutput and self.tty.hungUp())
     {
         self.terminal_disconnected = true;
         return error.TerminalDisconnected;

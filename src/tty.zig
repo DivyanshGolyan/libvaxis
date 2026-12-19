@@ -36,7 +36,7 @@ pub const PosixTty = struct {
     fd: std.Io.File,
 
     /// File.Writer for efficient buffered writing
-    tty_writer: std.Io.File.Writer,
+    output: vaxis.TerminalOutput,
 
     pub const SignalHandler = struct {
         context: *anyopaque,
@@ -80,7 +80,7 @@ pub const PosixTty = struct {
             .io = io,
             .fd = f,
             .termios = termios,
-            .tty_writer = f.writerStreaming(io, buffer),
+            .output = .init(f, io, buffer),
         };
 
         global_tty = self;
@@ -145,7 +145,7 @@ pub const PosixTty = struct {
     }
 
     pub fn writer(self: *PosixTty) *std.Io.Writer {
-        return &self.tty_writer.interface;
+        return self.output.writer();
     }
 
     pub fn read(self: *const PosixTty, buf: []u8) !usize {
@@ -366,7 +366,7 @@ pub const WindowsTty = struct {
     event_state: EventState = .{},
 
     /// File.Writer for efficient buffered writing
-    tty_writer: std.Io.File.Writer,
+    output: vaxis.TerminalOutput,
 
     /// The last mouse button that was pressed. We store the previous state of button presses on each
     /// mouse event so we can detect which button was released
@@ -423,7 +423,7 @@ pub const WindowsTty = struct {
             .initial_codepage = initial_output_codepage,
             .initial_input_mode = initial_input_mode,
             .initial_output_mode = initial_output_mode,
-            .tty_writer = .initStreaming(stdout, io, buffer),
+            .output = .init(stdout, io, buffer),
         };
 
         // VT input alone loses key releases and modifier keys. Win32-input-mode
@@ -438,7 +438,7 @@ pub const WindowsTty = struct {
     }
 
     pub fn deinit(self: WindowsTty) void {
-        var output: std.Io.File.Writer = .initStreaming(self.tty_writer.file, self.tty_writer.io, &.{});
+        var output: std.Io.File.Writer = .initStreaming(self.output.stream.file, self.output.stream.io, &.{});
         output.interface.writeAll("\x1b[?9001l") catch {};
         _ = SetConsoleOutputCP(self.initial_codepage);
         setConsoleMode(self.stdin, self.initial_input_mode) catch {};
@@ -488,7 +488,7 @@ pub const WindowsTty = struct {
     }
 
     pub fn writer(self: *WindowsTty) *std.Io.Writer {
-        return &self.tty_writer.interface;
+        return self.output.writer();
     }
 
     pub fn read(self: *const WindowsTty, buf: []u8) !usize {
@@ -1177,7 +1177,7 @@ const WindowsInputTest = struct {
         .initial_codepage = 0,
         .initial_input_mode = .{},
         .initial_output_mode = .{},
-        .tty_writer = undefined,
+        .output = undefined,
     },
     parser: Parser = .{},
 
