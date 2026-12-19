@@ -574,7 +574,7 @@ fn deliverClipboard(self: *App, ctx: *vxfw.EventContext, root: Widget, result: v
     var delivery = result;
     defer switch (delivery.outcome) {
         .text => |bytes| self.allocator.free(bytes),
-        .image => if (delivery.takeImage()) |bytes| self.allocator.free(bytes),
+        .binary => if (delivery.takeBinary()) |bytes| self.allocator.free(bytes),
         .delegated, .failure => {},
     };
     try self.syncClipboard(root);
@@ -2007,7 +2007,7 @@ test "SUI-128 OSC 5522 transport delivers copied frames only to the current App 
             unreachable;
         }
     };
-    const choices: []const vxfw.clipboard.Choice = &.{.{ .read = .{ .mime = .text, .max_bytes = 32 } }};
+    const choices: []const vxfw.clipboard.Choice = &.{.{ .read = .{ .mime = "text/plain", .max_bytes = 32 } }};
     const Scenario = enum { current, current_during_paste_drain, destination_changed, window_blurred };
     for (std.enums.values(Scenario)) |scenario| {
         var observed: Observe = .{};
@@ -2119,7 +2119,7 @@ test "SUI-147 OSC 5522 clipboard expiry follows the latest frame deadline" {
     vtable.now = Observe.now;
     var io = testing.io;
     io.vtable = &vtable;
-    const choices: []const vxfw.clipboard.Choice = &.{.{ .read = .{ .mime = .text, .max_bytes = 8 } }};
+    const choices: []const vxfw.clipboard.Choice = &.{.{ .read = .{ .mime = "text/plain", .max_bytes = 8 } }};
     for ([_]i64{ 750, 5000 }) |idle_ms| {
         for ([_]i96{ -1, 0, 1 }) |offset| {
             var observed: Observe = .{};
@@ -2182,8 +2182,8 @@ test "OSC 5522 clipboard settles unclaimed buffers when the receiver returns an 
             const self: *@This() = @ptrCast(@alignCast(raw));
             const result = event.clipboard_read;
             if (self.adopt) {
-                self.adopted = result.takeImage() orelse return error.MissingImage;
-                try testing.expectEqual(null, result.takeImage());
+                self.adopted = result.takeBinary() orelse return error.MissingImage;
+                try testing.expectEqual(null, result.takeBinary());
             }
             return error.HandlerFailed;
         }
@@ -2214,7 +2214,7 @@ test "OSC 5522 clipboard settles unclaimed buffers when the receiver returns an 
         const bytes = try testing.allocator.dupe(u8, "image");
         try testing.expectError(error.HandlerFailed, app.deliverClipboard(&ctx, root, .{
             .generation = 1,
-            .outcome = .{ .image = .{ .mime = .png, .bytes = bytes } },
+            .outcome = .{ .binary = .{ .mime = "image/png", .bytes = bytes } },
         }));
         if (adopt) try testing.expectEqualStrings("image", receiver.adopted.?);
     }
