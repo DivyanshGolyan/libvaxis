@@ -745,7 +745,7 @@ const MouseHandler = struct {
         self.hover_shape = if (hover) |grab| grab.shape else null;
 
         if (self.grab) |grab| {
-            if (mouse.type == .release and (mouse.button == .left or mouse.button == .none)) self.grab = null;
+            if (mouse.releases(.left)) self.grab = null;
             return deliverGrab(grab, app, ctx, mouse);
         }
 

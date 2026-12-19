@@ -1080,3 +1080,51 @@ test "onFirstRow follows the drawn rows, and hard lines before any draw" {
     _ = area.apply(.up);
     try testing.expect(area.onFirstRow());
 }
+
+test "default paste prefers supplied text over Enter Ctrl-J and Tab" {
+    var storage: [16]u8 = undefined;
+    var area = T.init(&storage);
+    var ctx = context(testing.allocator);
+    defer ctx.cmds.deinit(testing.allocator);
+    try area.handleEvent(&ctx, .paste_start);
+    try area.handleEvent(&ctx, .{ .key_press = .{ .codepoint = vaxis.Key.enter, .text = "a" } });
+    try area.handleEvent(&ctx, .{ .key_press = .{ .codepoint = 'j', .mods = .{ .ctrl = true }, .text = "b" } });
+    try area.handleEvent(&ctx, .{ .key_press = .{ .codepoint = vaxis.Key.tab, .text = "c" } });
+    try area.handleEvent(&ctx, .paste_end);
+    try expectText(&area, "abc", 3);
+}
+
+test "paste controls take precedence only for exact matches when requested" {
+    const K = vaxis.Key;
+    try testing.expectEqualStrings("\r", T.pasteBytes(.{ .codepoint = K.enter, .text = "a" }, .controls_first).?);
+    try testing.expectEqualStrings("\n", T.pasteBytes(.{ .codepoint = 'j', .mods = .{ .ctrl = true }, .text = "b" }, .controls_first).?);
+    try testing.expectEqualStrings("\t", T.pasteBytes(.{ .codepoint = K.tab, .text = "c" }, .controls_first).?);
+    try testing.expectEqualStrings("d", T.pasteBytes(.{ .codepoint = K.enter, .mods = .{ .shift = true }, .text = "d" }, .controls_first).?);
+    try testing.expectEqualStrings("", T.pasteBytes(.{ .codepoint = K.enter, .text = "" }, .text_first).?);
+    try testing.expect(T.pasteBytes(.{ .codepoint = K.left }, .controls_first) == null);
+}
+
+test "editor queries follow streamed input and wrapped rows without moving the caret" {
+    var storage: [16]u8 = undefined;
+    var area = T.init(&storage);
+    try testing.expectEqual(storage.len, area.capacity());
+    _ = area.apply(.beginPaste);
+    try testing.expect(area.pasting());
+    _ = area.apply(.{ .feedPaste = "\xc3" });
+    try testing.expect(area.hasPartialScalar());
+    _ = area.apply(.{ .feedPaste = "\xa9" });
+    try testing.expect(!area.hasPartialScalar());
+    _ = area.apply(.{ .endPaste = .marker });
+    try testing.expect(!area.pasting());
+    try expectText(&area, "é", 2);
+    _ = area.setText("a\nbcdef", 0);
+    try testing.expect(!area.onLastRow());
+    _ = area.setCursor(2);
+    try testing.expect(area.onLastRow());
+    try drawAt(&area, 3);
+    try testing.expect(!area.onLastRow());
+    try expectText(&area, "a\nbcdef", 2);
+    try testing.expect(area.apply(.down).handled);
+    try testing.expect(area.onLastRow());
+    try testing.expect(!area.apply(.down).handled);
+}
