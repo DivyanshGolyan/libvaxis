@@ -1,3 +1,4 @@
+const ctlseqs = @import("ctlseqs.zig");
 const std = @import("std");
 const testing = std.testing;
 const Color = @import("Cell.zig").Color;
@@ -196,8 +197,8 @@ pub fn parse(self: *Parser, input: []const u8, paste_allocator: ?std.mem.Allocat
     if (self.osc_5522) |osc| {
         if (osc.inProgress()) {
             if (osc.draining) {
-                const paste_start = "\x1b[200~";
-                const paste_end = "\x1b[201~";
+                const paste_start = ctlseqs.bp_start;
+                const paste_end = ctlseqs.bp_end;
                 if (input.len < paste_start.len and
                     (std.mem.startsWith(u8, paste_start, input) or std.mem.startsWith(u8, paste_end, input)))
                     return .{ .event = null, .n = 0 };

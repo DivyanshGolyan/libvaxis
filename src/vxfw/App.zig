@@ -107,8 +107,6 @@ const Clipboard = struct {
     target: ?u64 = null,
     deadline: ?std.Io.Timestamp = null,
 
-    const idle_timeout: std.Io.Duration = .fromSeconds(5);
-
     fn init(options: vxfw.clipboard.Options) Clipboard {
         return .{ .options = options, .transaction = .{ .choices = options.choices } };
     }
@@ -544,7 +542,7 @@ fn clipboardFrame(self: *App, ctx: *vxfw.EventContext, root: Widget, payload: []
     if (ctx.quit) return;
     const effect = clipboard.transaction.receive(self.allocator, payload, clipboard.target);
     clipboard.deadline = if (clipboard.transaction.pending())
-        std.Io.Timestamp.now(self.io, .awake).addDuration(Clipboard.idle_timeout)
+        std.Io.Timestamp.now(self.io, .awake).addDuration(clipboard.options.idle_timeout)
     else
         null;
     if (effect) |action| switch (action) {
@@ -2017,7 +2015,7 @@ test "SUI-128 OSC 5522 transport delivers copied frames only to the current App 
         var ctx: vxfw.EventContext = .{ .io = testing.io, .alloc = testing.allocator, .cmds = .empty };
         defer ctx.cmds.deinit(testing.allocator);
         var output: [128]u8 = undefined;
-        var state: Clipboard = .init(.{ .currentTarget = Observe.target, .choices = choices });
+        var state: Clipboard = .init(.{ .currentTarget = Observe.target, .choices = choices, .idle_timeout = .fromSeconds(5) });
         state.window_focused = true;
         var app: App = .{
             .io = testing.io,
@@ -2115,49 +2113,51 @@ test "SUI-147 OSC 5522 clipboard expiry follows the latest frame deadline" {
     var io = testing.io;
     io.vtable = &vtable;
     const choices: []const vxfw.clipboard.Choice = &.{.{ .read = .{ .mime = .text, .max_bytes = 8 } }};
-    for ([_]i96{ -1, 0, 1 }) |offset| {
-        var observed: Observe = .{};
-        const root: Widget = .{ .userdata = &observed, .eventHandler = Observe.handle, .drawFn = Observe.draw };
-        var ctx: vxfw.EventContext = .{ .io = io, .alloc = testing.allocator, .cmds = .empty };
-        defer ctx.cmds.deinit(testing.allocator);
-        var output: [128]u8 = undefined;
-        var state: Clipboard = .init(.{ .currentTarget = Observe.target, .choices = choices });
-        state.window_focused = true;
-        state.supported = true;
-        var app: App = .{
-            .io = io,
-            .allocator = testing.allocator,
-            .tty = try .init(io, &output),
-            .vx = undefined,
-            .timers = .empty,
-            .wants_focus = null,
-            .clipboard = state,
-        };
-        defer app.tty.deinit();
-        defer app.clipboard.?.transaction.deinit(testing.allocator);
-        Observe.time = 100 * std.time.ns_per_s;
-        for ([_][]const u8{
-            "type=read:status=OK:pw=dG9rZW4=",
-            "type=read:status=DATA:mime=Lg==;dGV4dC9wbGFpbg==",
-            "type=read:status=DONE",
-            "type=read:status=OK:id=1",
-        }) |frame| {
-            Observe.time += 100 * std.time.ns_per_ms;
-            try app.clipboardFrame(&ctx, root, frame);
+    for ([_]i64{ 750, 5000 }) |idle_ms| {
+        for ([_]i96{ -1, 0, 1 }) |offset| {
+            var observed: Observe = .{};
+            const root: Widget = .{ .userdata = &observed, .eventHandler = Observe.handle, .drawFn = Observe.draw };
+            var ctx: vxfw.EventContext = .{ .io = io, .alloc = testing.allocator, .cmds = .empty };
+            defer ctx.cmds.deinit(testing.allocator);
+            var output: [128]u8 = undefined;
+            var state: Clipboard = .init(.{ .currentTarget = Observe.target, .choices = choices, .idle_timeout = .fromMilliseconds(idle_ms) });
+            state.window_focused = true;
+            state.supported = true;
+            var app: App = .{
+                .io = io,
+                .allocator = testing.allocator,
+                .tty = try .init(io, &output),
+                .vx = undefined,
+                .timers = .empty,
+                .wants_focus = null,
+                .clipboard = state,
+            };
+            defer app.tty.deinit();
+            defer app.clipboard.?.transaction.deinit(testing.allocator);
+            Observe.time = 100 * std.time.ns_per_s;
+            for ([_][]const u8{
+                "type=read:status=OK:pw=dG9rZW4=",
+                "type=read:status=DATA:mime=Lg==;dGV4dC9wbGFpbg==",
+                "type=read:status=DONE",
+                "type=read:status=OK:id=1",
+            }) |frame| {
+                Observe.time += 100 * std.time.ns_per_ms;
+                try app.clipboardFrame(&ctx, root, frame);
+            }
+            const expires_at = Observe.time + idle_ms * std.time.ns_per_ms;
+            try testing.expectEqual(std.Io.Timeout{ .deadline = .{ .raw = .fromNanoseconds(expires_at), .clock = .awake } }, app.waitTimeout(null));
+            try testing.expectEqual(std.Io.Timeout{ .deadline = .{ .raw = .fromNanoseconds(expires_at - 1), .clock = .awake } }, app.waitTimeout(.fromNanoseconds(expires_at - 1)));
+            Observe.time += idle_ms * std.time.ns_per_ms + offset;
+            try app.expireClipboard(&ctx, root);
+            try testing.expectEqual(@as(usize, @intFromBool(offset >= 0)), observed.expired);
+            try app.clipboardFrame(&ctx, root, "type=read:status=DATA:id=1:mime=dGV4dC9wbGFpbg==;eA==");
+            try app.clipboardFrame(&ctx, root, "type=read:status=DONE:id=1");
+            try testing.expectEqual(@as(usize, @intFromBool(offset < 0)), observed.starts);
+            try testing.expectEqual(std.Io.Timeout.none, app.waitTimeout(null));
+            Observe.time += 6 * std.time.ns_per_s;
+            try app.expireClipboard(&ctx, root);
+            try testing.expectEqual(@as(usize, @intFromBool(offset >= 0)), observed.expired);
         }
-        const expires_at = Observe.time + 5 * std.time.ns_per_s;
-        try testing.expectEqual(std.Io.Timeout{ .deadline = .{ .raw = .fromNanoseconds(expires_at), .clock = .awake } }, app.waitTimeout(null));
-        try testing.expectEqual(std.Io.Timeout{ .deadline = .{ .raw = .fromNanoseconds(expires_at - 1), .clock = .awake } }, app.waitTimeout(.fromNanoseconds(expires_at - 1)));
-        Observe.time += 5 * std.time.ns_per_s + offset;
-        try app.expireClipboard(&ctx, root);
-        try testing.expectEqual(@as(usize, @intFromBool(offset >= 0)), observed.expired);
-        try app.clipboardFrame(&ctx, root, "type=read:status=DATA:id=1:mime=dGV4dC9wbGFpbg==;eA==");
-        try app.clipboardFrame(&ctx, root, "type=read:status=DONE:id=1");
-        try testing.expectEqual(@as(usize, @intFromBool(offset < 0)), observed.starts);
-        try testing.expectEqual(std.Io.Timeout.none, app.waitTimeout(null));
-        Observe.time += 6 * std.time.ns_per_s;
-        try app.expireClipboard(&ctx, root);
-        try testing.expectEqual(@as(usize, @intFromBool(offset >= 0)), observed.expired);
     }
 }
 
@@ -2191,7 +2191,7 @@ test "OSC 5522 clipboard settles unclaimed buffers when the receiver returns an 
         const root: Widget = .{ .userdata = &receiver, .eventHandler = Receiver.handle, .drawFn = Receiver.draw };
         var ctx: vxfw.EventContext = .{ .io = testing.io, .alloc = testing.allocator, .cmds = .empty };
         defer ctx.cmds.deinit(testing.allocator);
-        var state: Clipboard = .init(.{ .currentTarget = Receiver.target, .choices = &.{} });
+        var state: Clipboard = .init(.{ .currentTarget = Receiver.target, .choices = &.{}, .idle_timeout = .fromSeconds(5) });
         state.window_focused = true;
         state.supported = true;
         var app: App = .{
