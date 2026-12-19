@@ -44,6 +44,15 @@ pub const Character = struct {
         if (self.tab_index != no_tab and self.tab_index < buffer.len and buffer[self.tab_index] == '\t') return buffer[self.tab_index..][0..1];
         return self.grapheme;
     }
+
+    /// Byte offset in the original print buffer, including expanded tabs.
+    pub fn sourceOffset(self: Character, buffer: []const u8) ?usize {
+        if (self.grapheme.len == 0) return null;
+        const bytes = self.source(buffer);
+        const offset = @intFromPtr(bytes.ptr) -% @intFromPtr(buffer.ptr);
+        if (offset >= buffer.len or bytes.len > buffer.len - offset) return null;
+        return offset;
+    }
 };
 
 pub const CursorShape = enum {
@@ -245,4 +254,22 @@ test {
 
 test "Cell stores only an image reference" {
     if (@sizeOf(usize) == 8) try std.testing.expectEqual(@as(usize, 88), @sizeOf(@This()));
+}
+
+test "sourceOffset requires a complete borrowed grapheme or expanded tab" {
+    var text = "a界\t".*;
+    const glyph: Character = .{ .grapheme = text[1..4] };
+    try std.testing.expectEqual(@as(?usize, 1), glyph.sourceOffset(&text));
+    try std.testing.expectEqual(@as(?usize, 0), glyph.sourceOffset(text[1..]));
+    try std.testing.expectEqual(null, glyph.sourceOffset(text[2..]));
+    try std.testing.expectEqual(null, glyph.sourceOffset(text[0..3]));
+    try std.testing.expectEqual(null, glyph.sourceOffset(text[0..1]));
+    try std.testing.expectEqual(null, glyph.sourceOffset("界"));
+    const empty: Character = .{ .grapheme = text[1..1] };
+    try std.testing.expectEqual(null, empty.sourceOffset(&text));
+    const tab = Character.tab(text[4..5], &text);
+    try std.testing.expectEqual(@as(?usize, 4), tab.sourceOffset(&text));
+    try std.testing.expectEqual(null, tab.sourceOffset(text[0..4]));
+    text[4] = 'x';
+    try std.testing.expectEqual(null, tab.sourceOffset(&text));
 }

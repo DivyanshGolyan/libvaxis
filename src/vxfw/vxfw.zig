@@ -152,8 +152,16 @@ pub const EventContext = struct {
         self.redraw = true;
     }
 
-    /// Cancel only focus requests appended since the saved command count.
-    pub fn discardFocusRequestsSince(self: *EventContext, start: usize) void {
+    pub const CommandCheckpoint = enum(usize) { _ };
+
+    /// Valid while the existing command prefix remains in this event's queue.
+    pub fn commandCheckpoint(self: *const EventContext) CommandCheckpoint {
+        return @fromBackingInt(self.cmds.items.len);
+    }
+
+    /// Cancel only focus requests appended since the checkpoint.
+    pub fn discardFocusRequestsSince(self: *EventContext, checkpoint: CommandCheckpoint) void {
+        const start = @backingInt(checkpoint);
         var kept = start;
         for (self.cmds.items[start..]) |command| {
             if (command == .request_focus) continue;
@@ -780,7 +788,11 @@ test "discardFocusRequestsSince keeps prior focus and preserves command order" {
     defer ctx.cmds.deinit(ctx.alloc);
     var text: Text = .{ .text = "example" };
     try ctx.requestFocus(text.widget());
-    const start = ctx.cmds.items.len;
+    const start = ctx.commandCheckpoint();
+    try ctx.requestFocus(text.widget());
+    try testing.expect(ctx.commandCheckpoint() != start);
+    ctx.discardFocusRequestsSince(start);
+    try testing.expectEqual(start, ctx.commandCheckpoint());
     try ctx.requestFocus(text.widget());
     try ctx.queueRefresh();
     try ctx.requestFocus(text.widget());
