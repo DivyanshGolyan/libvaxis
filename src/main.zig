@@ -31,6 +31,7 @@ pub const unicode = @import("unicode");
 
 pub const vxfw = @import("vxfw/vxfw.zig");
 
+pub const TerminalOutput = @import("TerminalOutput.zig");
 pub const Tty = tty.Tty;
 
 /// The size of the terminal screen
