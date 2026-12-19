@@ -3,7 +3,6 @@ const protocol = @import("../../clipboard.zig");
 const clipboard = @import("types.zig");
 const Choice = clipboard.Choice;
 const Failure = clipboard.Failure;
-const Mime = clipboard.Mime;
 const Result = clipboard.Result;
 
 const base64 = std.base64.standard;
@@ -12,17 +11,10 @@ const offer_limit = 4096;
 const password_limit = base64.Encoder.calcSize(128);
 const header_limit = 512;
 
-fn mimeName(mime: Mime) []const u8 {
-    return switch (mime) {
-        .png => "image/png",
-        .jpeg => "image/jpeg",
-        .text => "text/plain",
-        .tiff => "image/tiff",
-    };
-}
+const encoded_mime_limit = base64.Encoder.calcSize(clipboard.max_mime_len);
 
 pub const Request = struct {
-    buffer: [288]u8 = undefined,
+    buffer: [header_limit + encoded_mime_limit]u8 = undefined,
     len: usize = 0,
 
     pub fn bytes(self: *const Request) []const u8 {
@@ -72,7 +64,7 @@ pub const Transaction = struct {
     const Read = struct {
         epoch: u64,
         id: u64,
-        mime: Mime,
+        mime: []const u8,
         limit: usize,
         content: std.ArrayList(u8) = .empty,
         started: bool = false,
@@ -103,11 +95,11 @@ pub const Transaction = struct {
                 .receiving => {},
             }
             if (!self.started or self.content.items.len == 0) return null;
-            if (self.mime == .text and !std.unicode.utf8ValidateSlice(self.content.items)) return self.refusal(.invalid);
+            if (eql(self.mime, "text/plain") and !std.unicode.utf8ValidateSlice(self.content.items)) return self.refusal(.invalid);
             const bytes = self.content.toOwnedSlice(allocator) catch return self.refusal(.unavailable);
             return .{ .deliver = .{
                 .generation = self.epoch,
-                .outcome = if (self.mime == .text) .{ .text = bytes } else .{ .image = .{ .mime = self.mime, .bytes = bytes } },
+                .outcome = if (eql(self.mime, "text/plain")) .{ .text = bytes } else .{ .binary = .{ .mime = self.mime, .bytes = bytes } },
             } };
         }
 
@@ -144,13 +136,13 @@ pub const Transaction = struct {
         }
 
         fn append(self: *Read, allocator: std.mem.Allocator, frame: Frame) ?Failure {
-            var mime_encoded: [base64.Encoder.calcSize("text/plain".len)]u8 = undefined;
-            const expected = base64.Encoder.encode(&mime_encoded, mimeName(self.mime));
+            var mime_encoded: [encoded_mime_limit]u8 = undefined;
+            const expected = base64.Encoder.encode(&mime_encoded, self.mime);
             if (!eql(frame.mime orelse return .invalid, expected)) return .invalid;
             const size = decodedSize(frame.payload, chunk_limit) orelse return .invalid;
             const old_len = self.content.items.len;
             const limit = self.limit;
-            if (size > limit - old_len) return if (self.mime == .text) .text_too_long else .image_too_large;
+            if (size > limit - old_len) return if (eql(self.mime, "text/plain")) .text_too_long else .binary_too_large;
             const needed = old_len + size;
             if (needed > self.content.capacity) {
                 const capacity = @min(limit, @max(needed, @max(chunk_limit, self.content.capacity *| 2)));
@@ -398,20 +390,21 @@ fn preferredChoice(choices: []const Choice, types: protocol.Types) ?Choice {
             .read => |read| read.mime,
             .delegate => |mime| if (types.location == .primary) continue else mime,
         };
+        if (mime.len > clipboard.max_mime_len or eql(mime, ".")) continue;
         var tokens = types.iterator();
-        while (tokens.next()) |token| if (eql(token, mimeName(mime))) return choice;
+        while (tokens.next()) |token| if (eql(token, mime)) return choice;
     }
     return null;
 }
 
-fn makeRequest(id: u64, types: protocol.Types, mime: Mime) Request {
+fn makeRequest(id: u64, types: protocol.Types, mime: []const u8) Request {
     var request: Request = .{};
     var writer = std.Io.Writer.fixed(&request.buffer);
     writer.print("\x1b]5522;type=read:id={d}", .{id}) catch unreachable;
     if (types.location == .primary) writer.writeAll(":loc=primary") catch unreachable;
     if (types.password) |password| writer.print(":pw={s}:name=UGFzdGUgZXZlbnQ=", .{password}) catch unreachable;
-    var encoded: [base64.Encoder.calcSize("text/plain".len)]u8 = undefined;
-    writer.print(";{s}\x1b\\", .{base64.Encoder.encode(&encoded, mimeName(mime))}) catch unreachable;
+    var encoded: [encoded_mime_limit]u8 = undefined;
+    writer.print(";{s}\x1b\\", .{base64.Encoder.encode(&encoded, mime)}) catch unreachable;
     request.len = writer.end;
     return request;
 }
@@ -422,10 +415,10 @@ fn eql(a: []const u8, b: []const u8) bool {
 
 const testing = std.testing;
 const test_choices: []const Choice = &.{
-    .{ .read = .{ .mime = .png, .max_bytes = 16 * 1024 * 1024 } },
-    .{ .read = .{ .mime = .jpeg, .max_bytes = 16 * 1024 * 1024 } },
-    .{ .read = .{ .mime = .text, .max_bytes = 65_537 } },
-    .{ .delegate = .tiff },
+    .{ .read = .{ .mime = "image/png", .max_bytes = 16 * 1024 * 1024 } },
+    .{ .read = .{ .mime = "image/jpeg", .max_bytes = 16 * 1024 * 1024 } },
+    .{ .read = .{ .mime = "text/plain", .max_bytes = 65_537 } },
+    .{ .delegate = "image/tiff" },
 };
 
 fn testInput(transaction: *Transaction, epoch: u64, payload: []const u8) !void {
@@ -447,6 +440,27 @@ fn testChunk(transaction: *Transaction, epoch: u64, header: []const u8, data: []
 
 test "SUI-122 OSC 5522 clipboard offers request only a supported representation" {
     {
+        const suffix: [clipboard.max_mime_len - "application/".len]u8 = @splat('x');
+        const name = "application/" ++ suffix;
+        var transaction: Transaction = .{ .choices = &.{
+            .{ .read = .{ .mime = ".", .max_bytes = 1 } },
+            .{ .read = .{ .mime = name ++ "y", .max_bytes = 1 } },
+            .{ .read = .{ .mime = name, .max_bytes = 1 } },
+        } };
+        defer transaction.deinit(testing.allocator);
+        const request = (try testOffer(&transaction, 1, ". " ++ name ++ "y " ++ name)).?.read;
+        var encoded: [encoded_mime_limit]u8 = undefined;
+        _ = base64.Encoder.encode(&encoded, name);
+        try testing.expectEqualStrings("\x1b]5522;type=read:id=1;" ++ encoded ++ "\x1b\\", request.bytes());
+        try testInput(&transaction, 1, "type=read:status=OK:id=1");
+        try testInput(&transaction, 1, "type=read:status=DATA:id=1:mime=" ++ encoded ++ ";/w==");
+        var result = transaction.receive(testing.allocator, "type=read:status=DONE:id=1", 1).?.deliver;
+        const bytes = result.takeBinary().?;
+        defer testing.allocator.free(bytes);
+        try testing.expectEqualStrings(name, result.outcome.binary.mime);
+        try testing.expectEqualStrings("\xff", bytes);
+    }
+    {
         const cases = [_]struct { list: []const u8, type_payload: ?[]const u8 = null, local: bool = false }{
             .{ .list = "text/plain image/jpeg image/tiff image/png\n", .type_payload = "aW1hZ2UvcG5n" },
             .{ .list = "image/tiff\x0bimage/png\x0ctext/plain", .type_payload = "aW1hZ2UvcG5n" },
@@ -467,7 +481,7 @@ test "SUI-122 OSC 5522 clipboard offers request only a supported representation"
                 try testing.expectEqualStrings(expected, result.?.read.bytes());
             } else if (case.local) {
                 try testing.expectEqual(@as(u64, 17), result.?.deliver.generation);
-                try testing.expectEqual(.tiff, result.?.deliver.outcome.delegated);
+                try testing.expectEqualStrings("image/tiff", result.?.deliver.outcome.delegated);
             } else {
                 try testing.expectEqual(null, result);
             }
@@ -568,12 +582,12 @@ test "SUI-117 OSC 5522 clipboard reads settle only the live transaction" {
         try testInput(&transaction, 6, "type=read:status=DONE");
         try testInput(&transaction, 6, "type=read:status=DATA:id=1:mime=aW1hZ2UvanBlZw==;/9j/2Q==");
         var image = transaction.receive(testing.allocator, "type=read:status=DONE:id=1", 6).?.deliver;
-        const bytes = image.takeImage().?;
+        const bytes = image.takeBinary().?;
         defer testing.allocator.free(bytes);
         try testing.expectEqual(@as(u64, 6), image.generation);
-        try testing.expectEqual(.jpeg, image.outcome.image.mime);
+        try testing.expectEqualStrings("image/jpeg", image.outcome.binary.mime);
         try testing.expectEqualSlices(u8, &.{ 0xff, 0xd8, 0xff, 0xd9 }, bytes);
-        try testing.expectEqual(null, image.takeImage());
+        try testing.expectEqual(null, image.takeBinary());
         const request = (try testOffer(&transaction, 7, "image/png")).?.read;
         try testing.expectEqualStrings("\x1b]5522;type=read:id=2;aW1hZ2UvcG5n\x1b\\", request.bytes());
     }
@@ -688,10 +702,10 @@ test "SUI-118 OSC 5522 clipboard reads keep data within their byte bounds" {
             if (overflow) try testChunk(&transaction, 4, frame, "x");
             const result = transaction.receive(testing.allocator, "type=read:status=DONE", 4);
             if (overflow) {
-                try testing.expectEqual(if (eql(case.mime, "text/plain")) Failure.text_too_long else Failure.image_too_large, result.?.deliver.outcome.failure);
+                try testing.expectEqual(if (eql(case.mime, "text/plain")) Failure.text_too_long else Failure.binary_too_large, result.?.deliver.outcome.failure);
             } else {
                 const bytes = switch (result.?.deliver.outcome) {
-                    .image => |image| image.bytes.?,
+                    .binary => |image| image.bytes.?,
                     .text => |text| text,
                     else => return error.UnexpectedEffect,
                 };
